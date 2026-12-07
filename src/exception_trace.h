@@ -13,13 +13,14 @@ static void capture_exception_trace(int ref) {
             if (!m) continue;
             if (constructors && m->name == "<init>" && !frame->locals.empty() && frame->locals[0].ref == ref) continue;
             constructors = false;
-            if (count++ == 128) { trace += "\n\t... trace truncated at 128 frames"; VMS_DIAG(g_exception_traces)[ref] = std::move(trace); return; }
+            if (count++ == 128) { trace += "\n\t... trace truncated at 128 frames"; VMS_DIAG(g_exception_traces)[ref] = std::move(trace); obj_mark_aux(ref, Obj::AuxExceptionTrace); return; }
             std::string owner = VMS_CL(g_classes)[m->class_id].name;
             std::replace(owner.begin(), owner.end(), '/', '.');
             trace += "\n\tat " + owner + "." + m->name + m->desc + " (bci=" + std::to_string(frame->op_pc) + ")";
         }
     }
     VMS_DIAG(g_exception_traces)[ref] = std::move(trace);
+    obj_mark_aux(ref, Obj::AuxExceptionTrace);
 }
 static void log_exception_trace(int ref) {
     auto it = VMS_DIAG(g_exception_traces).find(ref);

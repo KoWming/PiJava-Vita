@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rebuild Java APIs, matching bundled examples, and the desktop VM or Switch NRO.
+"""Rebuild Java APIs, matching bundled examples, and desktop/Switch/Vita binaries.
 
 Each bundled JAR whose name matches examples/<name> is recompiled independently.
 Manifest and all non-class resources are preserved byte for byte. Bundled JARs
@@ -19,9 +19,20 @@ import sys
 import tempfile
 import zipfile
 
-ROOT = Path(__file__).resolve().parent.parent
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+from vita_pack import APP_VERSION as VITA_APP_VERSION, RELEASE_VERSION as VITA_RELEASE_VERSION, parse_vita_release_version
+
+ROOT = TOOLS_DIR.parent
 BUILD = ROOT / "build"
 VERSION = "0.2.114-keyui5-gpuf5-vm3"
+# Vita port revisions must not change the desktop/Switch release identity.
+VITA_VERSION = VERSION + "-vita10-p1perf7"
+VITA_LIBRARIES = ("vita2d", "SceAppMgr_stub", "SceCommonDialog_stub",
+                  "SceAudio_stub", "SceCtrl_stub", "SceTouch_stub", "SceDisplay_stub",
+                  "SceGxm_stub", "SceKernelThreadMgr_stub", "SceSysmem_stub", "SceLibKernel_stub",
+                  "ScePower_stub", "SceIofilemgr_stub", "SceRtc_stub", "pthread", "m")
 # NACP has only 15 usable UTF-8 bytes; use a compact chapter-save build identity.
 NACP_VERSION = "0.2.114-k5-sv1"
 # These legacy raw-opcode regression fixtures deliberately have no Java source.
@@ -92,6 +103,8 @@ def rebuild_java(compiler):
 
 def rebuild_examples(compiler):
     examples = ROOT / "examples"
+    if not examples.is_dir():
+        return
     library = ROOT / "romfs" / "classes"
     directories = {path.name.lower(): path for path in examples.iterdir() if path.is_dir()}
     jars = sorted((ROOT / "romfs" / "jar").glob("*.jar"))
@@ -299,20 +312,130 @@ def switch(dkp, tools, args):
     print("Built " + str(output), flush=True)
 
 
-def vita_tools():
-    configured = os.environ.get("VITASDK")
+def vita_tools(override=None, no_vpk=False):
+    """Fail before compiling Java/VM when the native SDK or portlibs are absent."""
+    from vita_pack import PACK_TOOLS
+    configured = override or os.environ.get("VITASDK")
     if not configured:
-        raise BuildError("--vita requires VITASDK pointing to your VitaSDK installation")
+        raise BuildError("--vita requires --vita-sdk or VITASDK pointing to your VitaSDK installation")
     sdk = Path(configured).expanduser().resolve()
-    programs = {
-        "cxx": sdk / "bin" / "arm-vita-eabi-g++",
-        "cc": sdk / "bin" / "arm-vita-eabi-gcc",
-    }
-    missing = [str(path) for path in programs.values()
-               if not path.is_file() or not os.access(path, os.X_OK)]
+    programs = {"cxx": sdk / "bin/arm-vita-eabi-g++", "cc": sdk / "bin/arm-vita-eabi-gcc"}
+    if not no_vpk:
+        programs.update({name: sdk / "bin" / name for name in PACK_TOOLS})
+    headers = [sdk / "arm-vita-eabi/include" / name for name in
+               ("vita2d.h", "psp2/appmgr.h", "psp2/touch.h", "psp2/ctrl.h",
+                "psp2/audioout.h", "psp2/kernel/threadmgr.h", "psp2/display.h", "psp2/gxm.h")]
+    libraries = [sdk / "arm-vita-eabi/lib" / ("lib" + name + ".a") for name in VITA_LIBRARIES]
+    missing = [str(path) for path in programs.values() if not path.is_file() or not os.access(path, os.X_OK)]
+    missing += [str(path) for path in headers + libraries if not path.is_file()]
     if missing:
-        raise BuildError("--vita requires the VitaSDK toolchain; missing:\n  " + "\n  ".join(missing))
+        raise BuildError("--vita requires VitaSDK headers/stubs, libvita2d and packaging tools; missing:\n  "
+                         + "\n  ".join(missing))
     return sdk, {name: str(path) for name, path in programs.items()}
+
+
+def vita_environment(sdk, tools):
+    """Record compiler identity and content hashes, not merely local SDK paths."""
+    records = {}
+    for name in ("cc", "cxx"):
+        target = subprocess.check_output([tools[name], "-dumpmachine"], text=True).strip()
+        if target != "arm-vita-eabi":
+            raise BuildError("unexpected Vita compiler target: " + target)
+        records[name] = subprocess.check_output([tools[name], "--version"], text=True).splitlines()[0]
+    paths = list(tools.values()) + [sdk / "arm-vita-eabi/lib" / ("lib" + n + ".a") for n in VITA_LIBRARIES]
+    # libstdc++/newlib are compiler-provided rather than optional portlibs.
+    for name in ("libstdc++.a", "libc.a", "libgcc.a"):
+        path = Path(subprocess.check_output([tools["cxx"], "-print-file-name=" + name], text=True).strip())
+        if not path.is_file():
+            raise BuildError("Vita compiler cannot locate " + name)
+        paths.append(path)
+    return {"VITASDK": str(sdk), "version": VITA_VERSION, "app_version": VITA_APP_VERSION,
+            "target": "arm-vita-eabi", "compilers": records, "programs": tools,
+            "sha256": {str(Path(path).relative_to(sdk)) if Path(path).is_relative_to(sdk) else str(path):
+                       hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in paths}}
+
+
+def vita_source_fingerprint(rebuild_java_sources=True):
+    """Hash deterministic source/resource inputs; the VPK SHA remains artifact identity."""
+    from vita_pack import LICENSE_FILES, resource_files, runtime_files
+
+    inputs = set()
+    for path in (ROOT / "src").rglob("*"):
+        if "__pycache__" in path.parts or path.suffix in (".pyc", ".pyo"):
+            continue
+        if path.is_symlink():
+            raise BuildError("symlinked Vita source input: " + str(path))
+        if path.is_file():
+            inputs.add(path)
+    for name in ("build.py", "vita_pack.py", "vita_verify.py"):
+        inputs.add(ROOT / "tools" / name)
+    if (ROOT / "VERSION").is_file():
+        inputs.add(ROOT / "VERSION")
+    for source, destination in resource_files():
+        inputs.add(Path(source))
+    for source, destination in runtime_files():
+        if not rebuild_java_sources or not destination.startswith("classes/"):
+            inputs.add(Path(source))
+    if rebuild_java_sources:
+        for path in (ROOT / "java").rglob("*.java"):
+            if path.is_symlink():
+                raise BuildError("symlinked Java source input: " + str(path))
+            inputs.add(path)
+        inputs.add(ROOT / "tools" / "generate_library_manifest.py")
+    for name in LICENSE_FILES:
+        inputs.add(ROOT / name)
+
+    records = []
+    for path in sorted(inputs, key=lambda item: item.relative_to(ROOT).as_posix()):
+        if path.is_symlink() or not path.is_file():
+            raise BuildError("missing or symlinked Vita build input: " + str(path))
+        records.append({"path": path.relative_to(ROOT).as_posix(),
+                        "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+    manifest = {
+        "schema": 1,
+        "identity_kind": "deterministic_source_inputs_not_binary_artifact",
+        "java_source_rebuild": bool(rebuild_java_sources),
+        "inputs": records,
+    }
+    encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    manifest["source_input_sha256"] = hashlib.sha256(encoded).hexdigest()
+    return manifest["source_input_sha256"], manifest
+
+
+VITA_SCE_HEADROOM = 0x10000
+# Owned GNU ld augmentation, not a copy of the SDK linker script. Keep the
+# reserve before TLS/init/data; page alignment alone can leave only a few bytes
+# for the module/import metadata that vita-elf-create appends to the RX segment.
+VITA_LINKER_AUGMENT = "SECTIONS { . = ALIGN(0x10000) + 0x10000; } INSERT BEFORE .tdata;\n"
+
+
+def vita_link_flags(directory):
+    script = Path(directory) / "sce-headroom.ld"
+    script.write_text(VITA_LINKER_AUGMENT, encoding="ascii")
+    return ["-Wl,-q", "-Wl,--gc-sections", "-Wl,--build-id=none",
+            "-Wl,--undefined=sceUserMainThreadStackSize", "-Wl,--undefined=_newlib_heap_size_user",
+            "-Xlinker", "-T", "-Xlinker", str(script)]
+
+
+def vita_check_headroom(elf):
+    """Catch incompatible SDK layouts before vita-elf-create can crash."""
+    from vita_verify import CheckError, check_elf
+    data = Path(elf).read_bytes()
+    try:
+        check_elf(data)
+    except CheckError as error:
+        raise BuildError(str(error)) from error
+    phoff = struct.unpack_from("<I", data, 28)[0]
+    phsize, phnum = struct.unpack_from("<HH", data, 42)
+    loads = [struct.unpack_from("<8I", data, phoff + i * phsize) for i in range(phnum)
+             if struct.unpack_from("<I", data, phoff + i * phsize)[0] == 1]
+    if len(loads) < 2 or not loads[0][6] & 1:
+        raise BuildError("Vita ELF must have an executable LOAD followed by a separate data LOAD")
+    gap = loads[1][2] - (loads[0][2] + loads[0][5])
+    if gap < VITA_SCE_HEADROOM:
+        raise BuildError("Vita ELF lacks SCE metadata headroom: " + str(gap)
+                         + " bytes available; need at least " + str(VITA_SCE_HEADROOM))
+    return gap
 
 
 def vita(tools, args):
@@ -321,42 +444,38 @@ def vita(tools, args):
     sdk_inc = Path(tools["cxx"]).parent.parent / "arm-vita-eabi" / "include"
     objects = BUILD / "vita"
     objects.mkdir(parents=True, exist_ok=True)
-    common = [
-        "-O3", "-mcpu=cortex-a9", "-mfpu=neon", "-mfloat-abi=hard",
-        "-fno-math-errno", "-fomit-frame-pointer",
-        "-g1", "-DJ2ME_VERSION=\"" + VERSION + "\"", "-ffile-prefix-map=" + str(ROOT) + "=.",
-        "-ffunction-sections", "-fdata-sections",
+    arch = ["-mthumb", "-mcpu=cortex-a9", "-mfpu=neon", "-mfloat-abi=hard"]
+    common = arch + [
+        "-O3", "-fno-math-errno", "-fomit-frame-pointer", "-g1", "-D__vita__",
+        "-DJ2ME_VERSION=\"" + VITA_VERSION + "\"",
+        "-DJ2ME_VITA_BUILD_FINGERPRINT=\"" + args.vita_source_fingerprint + "\"",
+        "-ffile-prefix-map=" + str(ROOT) + "=.",
+        "-ffile-prefix-map=" + str(sdk_inc.parent.parent) + "=/vitasdk",
+        "-ffunction-sections", "-fdata-sections", "-frandom-seed=pijava-vita1",
         "-DJ2ME_ENABLE_JIT=0", "-DJ2ME_ENABLE_FFMPEG=0",
         "-I" + str(sdk_inc), "-I" + str(ROOT / "src"),
     ]
     run("Compiling Vita VM", [tools["cxx"]] + common + [
         "-std=gnu++17", "-fno-exceptions", "-fno-rtti",
         "-c", ROOT / "src" / "j2mevm.cpp", "-o", objects / "j2mevm.o"])
-    run("Compiling Vita DEFLATE helper", [tools["cc"], "-O3", "-mcpu=cortex-a9", "-mfpu=neon", "-mfloat-abi=hard", "-std=gnu11",
-        "-I" + str(sdk_inc), "-c", ROOT / "src" / "puff.c", "-o", objects / "puff.o"])
+    run("Compiling Vita DEFLATE helper", [tools["cc"]] + common + ["-std=gnu11",
+        "-c", ROOT / "src" / "puff.c", "-o", objects / "puff.o"])
     elf = objects / "j2mevm.elf"
-    run("Linking Vita ELF", [tools["cxx"], "-Wl,-q", "-Wl,--gc-sections",
-        "-Wl,--undefined=sceUserMainThreadStackSize",
-        objects / "j2mevm.o", objects / "puff.o", "-o", elf,
-        "-lvita2d", "-lSceAppMgr_stub", "-lSceCommonDialog_stub",
-        "-lSceAudio_stub", "-lSceCtrl_stub", "-lSceDisplay_stub",
-        "-lSceGxm_stub", "-lSceKernelThreadMgr_stub", "-lSceSysmem_stub", "-lSceLibKernel_stub",
-        "-lScePower_stub",
-        "-lpthread", "-lm"])
+    run("Linking Vita ELF", [tools["cxx"]] + arch + vita_link_flags(objects) + [
+        objects / "j2mevm.o", objects / "puff.o", "-o", elf] + ["-l" + name for name in VITA_LIBRARIES])
     if not elf.is_file():
         raise BuildError("Vita link did not produce " + str(elf))
-    with elf.open("rb") as binary:
-        header = binary.read(20)
-    if len(header) != 20 or header[:4] != b"\x7fELF" or header[4] != 1 or header[18:20] != b"\x28\x00":
-        raise BuildError("Vita output is not a 32-bit little-endian ARM ELF")
+    vita_check_headroom(elf)
     print("Built " + str(elf), flush=True)
     if args.no_vpk:
         return elf
     sdk = Path(tools["cxx"]).parent.parent
-    vpk = BUILD / ("PiJava-vita-" + VERSION + ".vpk")
+    vpk = Path(args.vita_output) if args.vita_output else (BUILD / ("PiJava-Vita-" + args.vita_release_tag + ".vpk"))
     run("Packaging Vita VPK", [sys.executable, "-B", ROOT / "tools" / "vita_pack.py",
-        "--elf", elf, "--output", vpk, "--sdk", sdk])
-    run("Verifying Vita VPK", [sys.executable, "-B", ROOT / "tools" / "vita_verify.py", vpk])
+        "--elf", elf, "--output", vpk, "--sdk", sdk, "--title-id", args.vita_title_id,
+        "--name", args.vita_name, "--version", args.vita_app_version])
+    run("Verifying Vita VPK", [sys.executable, "-B", ROOT / "tools" / "vita_verify.py", vpk,
+        "--title-id", args.vita_title_id])
     print("Built " + str(vpk), flush=True)
     return elf
 
@@ -364,7 +483,16 @@ def vita(tools, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--switch", action="store_true", help="build Switch NRO instead of desktop VM; requires DEVKITPRO")
-    parser.add_argument("--vita", action="store_true", help="build interpreter-only Vita ELF and VPK; requires VITASDK")
+    parser.add_argument("--vita", action="store_true", help="build interpreter-only Vita ELF and VPK; requires VITASDK or --vita-sdk")
+    parser.add_argument("--vita-sdk", type=Path, help="VitaSDK root (overrides VITASDK)")
+    parser.add_argument("--vita-preflight", action="store_true", help="with --vita, check SDK/assets and record toolchain without compiling")
+    parser.add_argument("--vita-title-id", default="PJAV00001", help="Vita title id (AAAA00000)")
+    parser.add_argument("--vita-name", default="Pi Java Vita", help="Vita SFO application title")
+    parser.add_argument("--vita-release-version", default=None, help="Vita release tag/version used in VPK filename (defaults to VERSION file)")
+    parser.add_argument("--vita-app-version", default=None, help="Vita SFO APP_VER (NN.NN; derived from release version if omitted)")
+    parser.add_argument("--vita-output", type=Path, default=None, help="explicit output path for packaged Vita VPK")
+    parser.add_argument("--print-vita-version", nargs="?", const="", default=None, metavar="RAW_VERSION",
+                        help="print normalized Vita release tag, SFO APP_VER, and VPK filename as JSON and exit")
     parser.add_argument("--no-vpk", action="store_true", help="with --vita, stop after the ELF and skip VPK packaging")
     parser.add_argument("--switch-cpu-only", action="store_true", help="omit optional deko3d presentation backend from Switch build")
     parser.add_argument("--frozen-java", action="store_true", help="preserve supplied romfs/classes and bundled JAR bytes; skip Java and example rebuilds")
@@ -376,8 +504,22 @@ def main():
     parser.add_argument("--app-author", default="乔治的蛋", help="Switch NACP author")
     args = parser.parse_args()
     try:
+        if args.print_vita_version is not None:
+            from vita_pack import PackError
+            try:
+                rel_tag, app_ver = parse_vita_release_version(args.print_vita_version or None)
+            except PackError as error:
+                raise BuildError(str(error)) from error
+            print(json.dumps({
+                "release_tag": rel_tag,
+                "app_version": args.vita_app_version or app_ver,
+                "vpk_name": f"PiJava-Vita-{rel_tag}.vpk",
+            }))
+            return 0
         if args.vita and args.switch:
             raise BuildError("--vita and --switch are mutually exclusive")
+        if (args.vita_preflight or args.vita_sdk or args.vita_output or args.vita_release_version) and not args.vita:
+            raise BuildError("--vita-preflight, --vita-sdk, --vita-output, and --vita-release-version require --vita")
         if args.switch:
             dkp, tools = switch_tools(args.no_nacp)
             os.environ["DEVKITPRO"] = str(dkp)
@@ -389,10 +531,36 @@ def main():
             BUILD.mkdir(parents=True, exist_ok=True)
             (BUILD / "switch-toolchain.json").write_text(json.dumps(environment, indent=2) + "\n")
         elif args.vita:
-            vita_sdk, vita_toolchain = vita_tools()
+            from vita_pack import PackError, resource_files, runtime_files
+            from vita_verify import CheckError, validate_metadata
+            try:
+                rel_tag, derived_app_ver = parse_vita_release_version(args.vita_release_version)
+                args.vita_release_tag = rel_tag
+                if not args.vita_app_version:
+                    args.vita_app_version = derived_app_ver
+                validate_metadata(args.vita_title_id, args.vita_name, args.vita_app_version)
+                vita_sdk, vita_toolchain = vita_tools(args.vita_sdk, args.no_vpk)
+                os.environ["VITASDK"] = str(vita_sdk)
+                os.environ.setdefault("SOURCE_DATE_EPOCH", "0")
+                resource_files()
+                runtime_files()
+                environment = vita_environment(vita_sdk, vita_toolchain)
+                args.vita_source_fingerprint, source_manifest = vita_source_fingerprint(not args.frozen_java)
+                environment["source_input_sha256"] = args.vita_source_fingerprint
+                environment["source_input_count"] = len(source_manifest["inputs"])
+                environment["app_version"] = args.vita_app_version
+                environment["title_id"] = args.vita_title_id
+                environment["name"] = args.vita_name
+            except (PackError, CheckError) as error:
+                raise BuildError(str(error)) from error
             BUILD.mkdir(parents=True, exist_ok=True)
-            (BUILD / "vita-toolchain.json").write_text(json.dumps(
-                {"VITASDK": str(vita_sdk), **vita_toolchain}, indent=2) + "\n")
+            (BUILD / "vita-toolchain.json").write_text(json.dumps(environment, indent=2, sort_keys=True) + "\n")
+            source_manifest["source_input_sha256"] = args.vita_source_fingerprint
+            (BUILD / "vita-source-inputs.json").write_text(
+                json.dumps(source_manifest, indent=2, sort_keys=True) + "\n")
+            if args.vita_preflight:
+                print("Vita SDK and production resources OK (no VM compilation)", flush=True)
+                return 0
         else:
             cc, cxx = executable(args.cc), executable(args.cxx)
         if any(not (ROOT / item['path']).is_file() for item in json.loads((ROOT/'assets-reuse.json').read_text())['files']):

@@ -2,6 +2,8 @@
 // sites (VMS_*_ACCESSOR). Each accessor goes through vm_state() (the P2.1-b facade) when the facade
 // is on, otherwise straight to the VMStorage object.
 #pragma once
+#include "bridge_top_table.h"
+#include "op_hist_table.h"
 #define J2ME_VMS_ROUTE(m, n) (::j2me_vmstate::vm_state().m.n)
 namespace j2me_vmstate { namespace acc {
 static inline CompletedPaintBudget241& exec_g_completed_paint241() noexcept { return J2ME_VMS_ROUTE(exec, g_completed_paint241); }
@@ -38,6 +40,23 @@ static inline int& exec_g_speed_cap() noexcept { return J2ME_VMS_ROUTE(exec, g_s
 static inline uint64_t& exec_g_poll_calls() noexcept { return J2ME_VMS_ROUTE(exec, g_poll_calls); }
 static inline uint64_t& exec_g_poll_gate_reads() noexcept { return J2ME_VMS_ROUTE(exec, g_poll_gate_reads); }
 static inline uint64_t& exec_g_poll_wait_us() noexcept { return J2ME_VMS_ROUTE(exec, g_poll_wait_us); }
+static inline uint64_t& exec_g_sleep_wait_us() noexcept { return J2ME_VMS_ROUTE(exec, g_sleep_wait_us); }
+static inline uint64_t& exec_g_sleep_calls() noexcept { return J2ME_VMS_ROUTE(exec, g_sleep_calls); }
+static inline uint64_t& exec_g_invoke_us() noexcept { return J2ME_VMS_ROUTE(exec, g_invoke_us); }
+static inline uint64_t& exec_g_invoke_calls() noexcept { return J2ME_VMS_ROUTE(exec, g_invoke_calls); }
+static inline uint64_t& exec_g_invoke_pre_us() noexcept { return J2ME_VMS_ROUTE(exec, g_invoke_pre_us); }
+static inline int& exec_g_invoke_depth() noexcept { return J2ME_VMS_ROUTE(exec, g_invoke_depth); }
+static inline uint64_t& exec_g_bridge_us() noexcept { return J2ME_VMS_ROUTE(exec, g_bridge_us); }
+static inline uint64_t& exec_g_bridge_calls() noexcept { return J2ME_VMS_ROUTE(exec, g_bridge_calls); }
+static inline int& exec_g_bridge_depth() noexcept { return J2ME_VMS_ROUTE(exec, g_bridge_depth); }
+static inline uint64_t& exec_g_bridge_inpaint_us() noexcept { return J2ME_VMS_ROUTE(exec, g_bridge_inpaint_us); }
+static inline uint64_t& exec_g_bridge_outpaint_us() noexcept { return J2ME_VMS_ROUTE(exec, g_bridge_outpaint_us); }
+static inline uint64_t& exec_g_service_us() noexcept { return J2ME_VMS_ROUTE(exec, g_service_us); }
+static inline uint64_t& exec_g_service_calls() noexcept { return J2ME_VMS_ROUTE(exec, g_service_calls); }
+static inline uint64_t& exec_g_paint_sum_us() noexcept { return J2ME_VMS_ROUTE(exec, g_paint_sum_us); }
+static inline bridge_top_table& exec_g_bridge_top() noexcept { return J2ME_VMS_ROUTE(exec, g_bridge_top); }
+static inline bool& exec_g_timing_on() noexcept { return J2ME_VMS_ROUTE(exec, g_timing_on); }
+static inline op_hist_table& exec_g_op_hist() noexcept { return J2ME_VMS_ROUTE(exec, g_op_hist); }
 static inline uint64_t& exec_g_poll_waits() noexcept { return J2ME_VMS_ROUTE(exec, g_poll_waits); }
 static inline GameClock& exec_g_game_clock() noexcept { return J2ME_VMS_ROUTE(exec, g_game_clock); }
 static inline int& exec_g_game_clock_mode() noexcept { return J2ME_VMS_ROUTE(exec, g_game_clock_mode); }
@@ -100,6 +119,7 @@ static inline uint64_t& heap_g_array_payload_live() noexcept { return J2ME_VMS_R
 static inline uint64_t& heap_g_array_payload_peak() noexcept { return J2ME_VMS_ROUTE(heap, g_array_payload_peak); }
 static inline uint64_t& heap_g_gc_array_refs_scanned() noexcept { return J2ME_VMS_ROUTE(heap, g_gc_array_refs_scanned); }
 static inline uint64_t& heap_g_gc_cycles() noexcept { return J2ME_VMS_ROUTE(heap, g_gc_cycles); }
+static inline int& heap_g_gc_last_live() noexcept { return J2ME_VMS_ROUTE(heap, g_gc_last_live); }
 static inline std::deque<Obj>& heap_g_heap() noexcept { return J2ME_VMS_ROUTE(heap, g_heap); }
 static inline std::vector<int>& heap_g_free() noexcept { return J2ME_VMS_ROUTE(heap, g_free); }
 static inline std::vector<std::pair<std::vector<Frame>*, JavaThreadContext*>>& heap_g_root_stacks() noexcept { return J2ME_VMS_ROUTE(heap, g_root_stacks); }
@@ -292,6 +312,10 @@ static inline uint64_t& render_g_m3g_native_vertices() noexcept { return J2ME_VM
 static inline uint64_t& render_g_m3g_native_matrices() noexcept { return J2ME_VMS_ROUTE(render, g_m3g_native_matrices); }
 static inline bool& render_g_m3g_prep241_enabled() noexcept { return J2ME_VMS_ROUTE(render, g_m3g_prep241_enabled); }
 static inline bool& render_g_m3g_mesh242_enabled() noexcept { return J2ME_VMS_ROUTE(render, g_m3g_mesh242_enabled); }
+static inline bool& render_g_m3g_submesh242_enabled() noexcept { return J2ME_VMS_ROUTE(render, g_m3g_submesh242_enabled); }
+static inline bool& render_g_m3g_half_fused_enabled() noexcept { return J2ME_VMS_ROUTE(render, g_m3g_half_fused_enabled); }
+static inline m3g_fill::State& render_m3g_primitive_fill() noexcept { return J2ME_VMS_ROUTE(render, m3g_primitive_fill); }
+static inline m3g_a2_backup::State& render_m3g_a2_backup() noexcept { return J2ME_VMS_ROUTE(render, m3g_a2_backup); }
 static inline bool& render_g_host_boundary242_enabled() noexcept { return J2ME_VMS_ROUTE(render, g_host_boundary242_enabled); }
 static inline uint64_t& render_g_m3g_native_triangles() noexcept { return J2ME_VMS_ROUTE(render, g_m3g_native_triangles); }
 static inline uint64_t& render_g_m3g_native_pixels() noexcept { return J2ME_VMS_ROUTE(render, g_m3g_native_pixels); }
@@ -309,6 +333,12 @@ static inline uint64_t& render_g_m3g_texture238_mips() noexcept { return J2ME_VM
 static inline uint64_t& render_g_m3g_texture238_declined() noexcept { return J2ME_VMS_ROUTE(render, g_m3g_texture238_declined); }
 static inline uint64_t& render_m3g_assembly242_gathered() noexcept { return J2ME_VMS_ROUTE(render, m3g_assembly242_gathered); }
 static inline uint64_t& render_m3g_assembly242_culled() noexcept { return J2ME_VMS_ROUTE(render, m3g_assembly242_culled); }
+static inline uint64_t& render_m3g_submesh242_calls() noexcept { return J2ME_VMS_ROUTE(render, m3g_submesh242_calls); }
+static inline uint64_t& render_m3g_submesh242_triangles() noexcept { return J2ME_VMS_ROUTE(render, m3g_submesh242_triangles); }
+static inline uint64_t& render_m3g_submesh242_culled() noexcept { return J2ME_VMS_ROUTE(render, m3g_submesh242_culled); }
+static inline uint64_t& render_m3g_submesh242_declines() noexcept { return J2ME_VMS_ROUTE(render, m3g_submesh242_declines); }
+static inline uint64_t& render_m3g_submesh242_pool_short() noexcept { return J2ME_VMS_ROUTE(render, m3g_submesh242_pool_short); }
+static inline uint64_t& render_m3g_submesh242_near_clip() noexcept { return J2ME_VMS_ROUTE(render, m3g_submesh242_near_clip); }
 static inline uint64_t& render_m3g_assembly242_emitted() noexcept { return J2ME_VMS_ROUTE(render, m3g_assembly242_emitted); }
 static inline uint64_t& render_m3g_assembly242_declines() noexcept { return J2ME_VMS_ROUTE(render, m3g_assembly242_declines); }
 static inline m3g_image241::Stats& render_m3g_image241_stats() noexcept { return J2ME_VMS_ROUTE(render, m3g_image241_stats); }
@@ -336,6 +366,13 @@ static inline int64_t& render_paint_hotspots241_longest_us() noexcept { return J
 // namespace-scope reference bindings (VMS_RS_NSREF)
 uint64_t& m3g_assembly242::vms_ref_gathered() noexcept { return ::j2me_vmstate::acc::render_m3g_assembly242_gathered(); }
 uint64_t& m3g_assembly242::vms_ref_culled() noexcept { return ::j2me_vmstate::acc::render_m3g_assembly242_culled(); }
+m3g_a2_backup::State& m3g_submesh242::vms_ref_backup() noexcept { return ::j2me_vmstate::acc::render_m3g_a2_backup(); }
+uint64_t& m3g_submesh242::vms_ref_calls() noexcept { return ::j2me_vmstate::acc::render_m3g_submesh242_calls(); }
+uint64_t& m3g_submesh242::vms_ref_triangles() noexcept { return ::j2me_vmstate::acc::render_m3g_submesh242_triangles(); }
+uint64_t& m3g_submesh242::vms_ref_culled() noexcept { return ::j2me_vmstate::acc::render_m3g_submesh242_culled(); }
+uint64_t& m3g_submesh242::vms_ref_declines() noexcept { return ::j2me_vmstate::acc::render_m3g_submesh242_declines(); }
+uint64_t& m3g_submesh242::vms_ref_pool_short() noexcept { return ::j2me_vmstate::acc::render_m3g_submesh242_pool_short(); }
+uint64_t& m3g_submesh242::vms_ref_near_clip() noexcept { return ::j2me_vmstate::acc::render_m3g_submesh242_near_clip(); }
 uint64_t& m3g_assembly242::vms_ref_emitted() noexcept { return ::j2me_vmstate::acc::render_m3g_assembly242_emitted(); }
 uint64_t& m3g_assembly242::vms_ref_declines() noexcept { return ::j2me_vmstate::acc::render_m3g_assembly242_declines(); }
 m3g_image241::Stats& m3g_image241::vms_ref_stats() noexcept { return ::j2me_vmstate::acc::render_m3g_image241_stats(); }

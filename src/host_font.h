@@ -95,6 +95,28 @@ public:
         return m;
     }
 
+    // Bounds containing every possible write by draw with the same arguments.
+    // Unlike measure, use draw's float baseline expression and horizontal clip.
+    // Empty ink is a successful empty bound. No raster/placement is changed.
+    struct DrawBounds { bool ok=false; int x=0,y=0,w=0,h=0; };
+    size_t generation() const { return faces_.size(); }
+    DrawBounds draw_bounds(int x,int y,const std::string& utf8,int height,int maxwidth,
+                           int screenw=1280,int screenh=720) {
+        DrawBounds b;
+        // This API is for bounded single-line damage queries, not arbitrary input.
+        if(!ready()||height<=0||height>256||maxwidth<=0||screenw<=0||screenh<=0||utf8.size()>128)return b;
+        const Layout layout=make_layout(utf8,height);
+        b.ok=true;if(!layout.ink)return b;
+        const float scale=stbtt_ScaleForMappingEmToPixels(&faces_[0].info,float(height));
+        const int64_t baseline=int64_t(y)+std::lround(faces_[0].ascent*scale);
+        const int64_t left=std::max<int64_t>({0,x,int64_t(x)+layout.left});
+        const int64_t right=std::min<int64_t>({screenw,int64_t(x)+maxwidth,int64_t(x)+layout.right+1});
+        const int64_t top=std::max<int64_t>(0,baseline+layout.top);
+        const int64_t bottom=std::min<int64_t>(screenh,baseline+layout.bottom+1);
+        if(left>=right||top>=bottom)return b;
+        b.x=int(left);b.y=int(top);b.w=int(right-left);b.h=int(bottom-top);return b;
+    }
+
     // pitch is measured in uint32_t pixels. y is the top of the font's
     // ascent/descent line box; height is em size, not a glyph's ink height.
     bool draw(uint32_t* frame, size_t pitch, int x, int y,

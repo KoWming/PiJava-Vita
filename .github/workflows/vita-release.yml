@@ -1,0 +1,227 @@
+name: Build and Release PS Vita VPK
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - 'V*'
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. v0.85; defaults to VERSION file)'
+        required: false
+        type: string
+      publish_release:
+        description: 'Create or update GitHub Release with the built VPK'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vita-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build & Publish Vita VPK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Audit repository for zero bundled game resources
+        run: |
+          set -euo pipefail
+          found="$(find . -not -path './.git*' \( -iname '*.jar' -o -iname '*.jad' \) -print)"
+          if [ -n "$found" ]; then
+            echo "::error::Game ROM/JAR/JAD resources must not exist in the repository:"
+            echo "$found"
+            exit 1
+          fi
+          echo "Repository audit passed: 0 game JAR/JAD files present."
+
+      - name: Resolve release version and VPK filename
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          raw_ver=""
+          if [ -n "${INPUT_VERSION}" ]; then
+            raw_ver="${INPUT_VERSION}"
+          elif [ "${REF_TYPE}" = "tag" ]; then
+            raw_ver="${REF_NAME}"
+          fi
+          info="$(python3 -B tools/build.py --print-vita-version "${raw_ver}")"
+          echo "Resolved Vita version metadata: ${info}"
+          python3 -B -c '
+          import json, os, sys
+          data = json.loads(sys.argv[1])
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"release_tag={data[\"release_tag\"]}\n")
+              out.write(f"app_version={data[\"app_version\"]}\n")
+              out.write(f"vpk_name={data[\"vpk_name\"]}\n")
+          ' "${info}"
+
+      - name: Prepare VitaSDK directory
+        run: |
+          sudo mkdir -p /usr/local/vitasdk
+          sudo chown -R "$(id -u):$(id -g)" /usr/local/vitasdk
+          echo "VITASDK=/usr/local/vitasdk" >> "$GITHUB_ENV"
+          echo "/usr/local/vitasdk/bin" >> "$GITHUB_PATH"
+
+      - name: Cache VitaSDK toolchain and portlibs
+        id: cache-vitasdk
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/vitasdk
+          key: vitasdk-ubuntu24-libvita2d-v1
+
+      - name: Install VitaSDK and libvita2d via vdpm
+        if: steps.cache-vitasdk.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl git bzip2 xz-utils zstd ca-certificates
+          rm -rf /tmp/vdpm
+          git clone --depth=1 https://github.com/vitasdk/vdpm.git /tmp/vdpm
+          cd /tmp/vdpm
+          VITASDK=/usr/local/vitasdk INSTALLDIR=/usr/local/vitasdk ./bootstrap-vitasdk.sh
+          export PATH="/usr/local/vitasdk/bin:$PATH"
+          vdpm install libvita2d
+          rm -rf /tmp/vdpm
+
+      - name: Run VitaSDK preflight and packaging checks
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s tools -p 'test_vita_packaging.py' -v
+          python3 -B tools/build.py --vita --vita-preflight --vita-release-version "${{ steps.meta.outputs.release_tag }}"
+
+      - name: Build and package PS Vita VPK
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH=0 python3 -B tools/build.py \
+            --vita \
+            --frozen-java \
+            --vita-release-version "${{ steps.meta.outputs.release_tag }}"
+
+      - name: Verify VPK integrity, zero game resources, and generate SHA-256
+        id: artifact
+        env:
+          VPK_NAME: ${{ steps.meta.outputs.vpk_name }}
+          APP_VER: ${{ steps.meta.outputs.app_version }}
+        run: |
+          set -euo pipefail
+          vpk_path="build/${VPK_NAME}"
+          test -f "${vpk_path}"
+          python3 -B tools/vita_verify.py "${vpk_path}" --title-id PJAV00001
+          python3 -B - "${vpk_path}" "${APP_VER}" <<'PY'
+          import sys, zipfile
+          from pathlib import Path
+          sys.path.insert(0, "tools")
+          import vita_verify
+
+          vpk = Path(sys.argv[1])
+          expected_ver = sys.argv[2]
+          with zipfile.ZipFile(vpk) as zf:
+              names = zf.namelist()
+              bad = [n for n in names if n.lower().endswith((".jar", ".jad")) or n.lower().startswith(("games/", "jar/"))]
+              if bad:
+                  raise SystemExit(f"Forbidden game entries found inside VPK: {bad}")
+              sfo = vita_verify.parse_sfo(zf.read("sce_sys/param.sfo"))
+              if sfo.get("APP_VER") != expected_ver:
+                  raise SystemExit(f"Expected APP_VER={expected_ver}, got {sfo.get('APP_VER')}")
+              print(f"VPK verified: entries={len(names)}, APP_VER={sfo.get('APP_VER')}, zero game JAR/JAD resources.")
+          PY
+          (cd build && sha256sum "${VPK_NAME}" > "${VPK_NAME}.sha256")
+          vpk_sha="$(awk '{print $1}' "build/${VPK_NAME}.sha256")"
+          vpk_bytes="$(stat -c '%s' "${vpk_path}")"
+          echo "vpk_sha256=${vpk_sha}" >> "$GITHUB_OUTPUT"
+          echo "vpk_bytes=${vpk_bytes}" >> "$GITHUB_OUTPUT"
+          cat "build/${VPK_NAME}.sha256"
+
+      - name: Upload VPK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.vpk_name }}
+          path: |
+            build/${{ steps.meta.outputs.vpk_name }}
+            build/${{ steps.meta.outputs.vpk_name }}.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on version tag or version update
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          DISPATCH_PUBLISH: ${{ inputs.publish_release }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          APP_VER: ${{ steps.meta.outputs.app_version }}
+          VPK_NAME: ${{ steps.meta.outputs.vpk_name }}
+          VPK_SHA: ${{ steps.artifact.outputs.vpk_sha256 }}
+          VPK_BYTES: ${{ steps.artifact.outputs.vpk_bytes }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          vpk_path="build/${VPK_NAME}"
+          sha_path="build/${VPK_NAME}.sha256"
+
+          release_exists=0
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            release_exists=1
+          fi
+
+          should_publish=0
+          if [ "${REF_TYPE}" = "tag" ]; then
+            should_publish=1
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${DISPATCH_PUBLISH}" = "true" ]; then
+            should_publish=1
+          elif [ "${EVENT_NAME}" = "push" ] && [ "${release_exists}" -eq 0 ]; then
+            echo "Detected new unreleased version ${RELEASE_TAG} in VERSION; publishing new GitHub Release."
+            should_publish=1
+          fi
+
+          if [ "${should_publish}" -eq 0 ]; then
+            echo "Release ${RELEASE_TAG} already exists. Update VERSION or push a new v* tag to publish a new Release."
+            exit 0
+          fi
+
+          notes_file="$(mktemp)"
+          cat > "${notes_file}" <<EOF
+          ## Pi Java Vita ${RELEASE_TAG} (APP_VER \`${APP_VER}\`)
+
+          - **安装包文件**：\`${VPK_NAME}\`（\`${VPK_BYTES}\` bytes）
+          - **SHA-256**：\`${VPK_SHA}\`
+          - **PS Vita Title ID**：\`PJAV00001\`（\`APP_VER = ${APP_VER}\`）
+          - **构建提交**：\`${COMMIT_SHA}\`
+          - **上游项目**：[incuryou/PiJava](https://github.com/incuryou/PiJava)（AI 辅助移植至 PlayStation Vita）
+
+          ### 安装与使用说明
+          1. 使用 VitaShell 安装 \`${VPK_NAME}\`（覆盖升级前建议备份 \`ux0:data/PiJava/\`）。
+          2. 将您合法拥有使用权的 J2ME 游戏（\`.jar\` / 可选同名 \`.jad\`）放入 \`ux0:data/PiJava/games/\`。
+          3. **声明**：本安装包与代码仓库均不包含任何游戏 ROM / JAR 资源本体。
+          EOF
+
+          if [ "${release_exists}" -eq 1 ]; then
+            gh release upload "${RELEASE_TAG}" "${vpk_path}" "${sha_path}" --clobber
+            gh release edit "${RELEASE_TAG}" --notes-file "${notes_file}"
+          else
+            gh release create "${RELEASE_TAG}" "${vpk_path}" "${sha_path}" \
+              --target "${COMMIT_SHA}" \
+              --title "Pi Java Vita ${RELEASE_TAG}" \
+              --notes-file "${notes_file}" \
+              --latest
+          fi
+          rm -f "${notes_file}"

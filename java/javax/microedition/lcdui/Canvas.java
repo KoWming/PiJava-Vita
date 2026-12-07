@@ -27,8 +27,8 @@ public abstract class Canvas extends Displayable {
     }
     public native void serviceRepaints();
     public native void setFullScreenMode(boolean mode);
-    public boolean hasPointerEvents() { return false; }
-    public boolean hasPointerMotionEvents() { return false; }
+    public native boolean hasPointerEvents();
+    public native boolean hasPointerMotionEvents();
     public boolean hasRepeatEvents() { return false; }
     public boolean isDoubleBuffered() { return true; }
     protected void pointerPressed(int x, int y) {}

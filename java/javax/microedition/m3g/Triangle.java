@@ -79,6 +79,20 @@ class Triangle
     private static native boolean _emit242(Triangle triangle, float[] verts, float[][] texc,
         int[] colors, int fan, boolean hasTex, boolean hasColors, boolean perspective, int units);
 
+    // A1: bounded per-submesh assembly.  Both are package-private so that
+    // Graphics3D can call them; the native returns false for every unsupported
+    // submesh, leaving the original fromVertAndTris path untouched.
+    static native boolean _submeshEnabled242();
+    static native boolean _submesh242(float[] vert, float[][] texc, Material material,
+        int shadingMode, boolean twoSide, boolean localCameraLight, float[] eyePos,
+        VertexArray vertNorms, Transform normalMatrix, M3GVector<Light> lights,
+        float[] lightEyePos, float[] lightEyeDir, int curScope, int[] tris,
+        int[] renderableTriangles, int cullingMode, VertexBuffer vertices,
+        boolean polygonClockwise, boolean perspectiveCorrect, boolean hasAA,
+        Appearance appearance, Graphics3D g3d);
+    // A2: true only when the same native call also completed the raster stage.
+    static native boolean _submeshRasterDone242();
+
 	Triangle() { }
 
 	public static final Triangle[] fromVertAndTris(
@@ -106,19 +120,7 @@ class Triangle
 		// Only allocate a new triangle array if it doesn't exist, or cannot fit the incoming mesh.
 		// Near-plane clipping can split a crossing triangle into two, hence the `* 2`, as
 		// the worst case here is a single triangle that takes the whole screen and is clipped to 2.
-		if(Triangle.result == null || totalTris * 2 > Triangle.result.length)
-		{
-			// Let's start off by copying the references of the old array to the
-			// new one. Saves having to reallocate all objects again whenever
-			// the size increases, as we can just reuse the same references.
-			final int oldLen = (Triangle.result == null) ? 0 : Triangle.result.length;
-
-			Triangle[] newRef = new Triangle[totalTris * 2];
-			if (oldLen > 0) { System.arraycopy(Triangle.result, 0, newRef, 0, oldLen); }
-
-			for (int i = oldLen; i < totalTris * 2; i++) {newRef[i] = new Triangle(); }
-			Triangle.result = newRef;
-		}
+		ensurePool(totalTris);
 
 		// These can be set only once for the entire mesh, as the material
 		// applies to all of it. If Vertex Color Tracking is enabled, each
@@ -408,6 +410,25 @@ class Triangle
 		return sortFrontToBack(Triangle.result, renderableTriangles[0]);
 	}
 
+	// A1: the Java pool-growth rule, factored out so Graphics3D can grow the
+	// pool before calling the native fast path.  This is byte-for-byte the same
+	// behaviour the original inline block in fromVertAndTris had.
+	static void ensurePool(int totalTris)
+	{
+		if(Triangle.result == null || totalTris * 2 > Triangle.result.length)
+		{
+			final int oldLen = (Triangle.result == null) ? 0 : Triangle.result.length;
+
+			Triangle[] newRef = new Triangle[totalTris * 2];
+			if (oldLen > 0) { System.arraycopy(Triangle.result, 0, newRef, 0, oldLen); }
+
+			for (int i = oldLen; i < totalTris * 2; i++) {newRef[i] = new Triangle(); }
+			Triangle.result = newRef;
+		}
+	}
+
+	static Triangle[] result242() { return Triangle.result; }
+
 	private static native boolean _lighting242(float[] eyePos, VertexArray vertNorms,
 		Transform normalMatrix, Material material, int shadingMode, boolean flipNormals,
 		boolean localCameraLight, M3GVector<Light> lights, float[] lightEyePos,
@@ -543,7 +564,7 @@ class Triangle
 				final int lightStride = l << 2; // l * 4
 
 				// Skip lights that aren't set to render or are at a different scope.
-				if (!light.isRenderingEnabled() || (light.getScope() & curScope) == 0)
+				if (light == null || !light.isRenderingEnabled() || (light.getScope() & curScope) == 0)
 				{
 					continue;
 				}

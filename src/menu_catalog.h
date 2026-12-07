@@ -16,13 +16,14 @@ struct State {
 
     template<class Entries>
     void rebuild(const Entries& items, std::vector<std::string>& labels,
-                 std::vector<std::string>& paths, std::vector<uint8_t>& saved) {
+                 std::vector<std::string>& paths, std::vector<uint8_t>& saved,
+                 bool keep_names = false) {
         labels.clear(); paths.clear();
         labels.reserve(items.size()); paths.reserve(items.size());
         for (const auto& item : items) { labels.push_back(item.label); paths.push_back(item.path); }
         details.assign(items.size(), {}); saved.assign(items.size(), 0);
         saved_known.assign(items.size(), 0);
-        names = game_names::Cache{}; // A rescan may replace a JAR at the same path.
+        if (!keep_names) names = game_names::Cache{}; // A rescan may replace a JAR at the same path.
         selected = -1; name_pending = false; dirty = false;
     }
     template<class Exists>

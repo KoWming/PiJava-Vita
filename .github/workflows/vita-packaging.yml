@@ -1,0 +1,48 @@
+name: Vita packaging checks
+
+on:
+  push:
+    paths:
+      - 'VERSION'
+      - 'tools/build.py'
+      - 'tools/vita_*.py'
+      - 'tools/test_vita_packaging.py'
+      - 'assets/vita/**'
+      - 'assets/icon.png'
+      - 'romfs/classes/**'
+      - 'romfs/font/**'
+      - 'romfs/skins/**'
+      - 'third_party/small12/**'
+      - 'third_party/unifont/**'
+      - 'third_party/ui-fonts/**'
+      - 'licenses/**'
+      - '.github/workflows/vita-packaging.yml'
+  pull_request:
+    paths:
+      - 'VERSION'
+      - 'tools/build.py'
+      - 'tools/vita_*.py'
+      - 'tools/test_vita_packaging.py'
+      - 'assets/vita/**'
+      - 'assets/icon.png'
+      - 'romfs/classes/**'
+      - 'romfs/font/**'
+      - 'romfs/skins/**'
+      - 'third_party/small12/**'
+      - 'third_party/unifont/**'
+      - 'third_party/ui-fonts/**'
+      - 'licenses/**'
+      - '.github/workflows/vita-packaging.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  packaging:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate resources, version metadata, and reject malformed packages
+        run: python3 -B -m unittest discover -s tools -p 'test_vita_packaging.py' -v

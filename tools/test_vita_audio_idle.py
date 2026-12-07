@@ -3,8 +3,8 @@
 
 Run: python3 tools/test_vita_audio_idle.py
 Requires Python 3 and a C++17 host compiler (CXX may override c++). Fake only
-sceAudioOut and the sink clock; audio parsing, rendering, player time, rates,
-loops, pause/stop semantics and end-event queues use production audio_engine.h.
+the native VitaSDK audio/thread APIs; audio parsing, rendering, player time,
+rates, loops, pause/stop semantics and end-event queues use the real Engine.
 SDK headers, the C++ unit and its executable are temporary; no VM build needed.
 """
 import os
@@ -12,73 +12,18 @@ from pathlib import Path
 import shlex
 import subprocess
 import tempfile
+import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "vita"))
+from vita_audio_test_support import write_sdk
 
-SDK_HEADER = r"""
-#pragma once
-#define SCE_AUDIO_OUT_PORT_TYPE_MAIN 0
-#define SCE_AUDIO_OUT_MODE_STEREO 1
-#define SCE_AUDIO_VOLUME_0DB 32768
-#define SCE_AUDIO_VOLUME_FLAG_L_CH 1
-#define SCE_AUDIO_VOLUME_FLAG_R_CH 2
-enum SceAudioOutChannelFlag { FakeChannels = 3 };
-int sceAudioOutOpenPort(int, int, int, int);
-int sceAudioOutSetVolume(int, SceAudioOutChannelFlag, int*);
-int sceAudioOutOutput(int, const void*);
-int sceAudioOutReleasePort(int);
-"""
 
 UNIT = r"""
-#include <algorithm>
-#include <cassert>
-#include <chrono>
-#include <cstdint>
+#include "sdk_support.h"
 #include <iostream>
-#include <string>
-#include <vector>
-#define J2ME_HOST_VITA 1
-// Include the REAL engine before clock substitution. Its production renderer,
-// WAV parser and p7 instrumentation remain intact and use their normal clock.
 #include "audio_engine.h"
-
-namespace fake {
-uint64_t now_us = 1000000;
-size_t opens = 0, outputs = 0, releases = 0;
-std::vector<int16_t> last_pcm;
-struct Clock {
-    using time_point = std::chrono::time_point<Clock, std::chrono::microseconds>;
-    static time_point now() { return time_point(std::chrono::microseconds(now_us)); }
-};
-}
-namespace std { namespace chrono { using VitaIdleTestClock = ::fake::Clock; } }
-#define steady_clock VitaIdleTestClock
+#define J2ME_HOST_VITA 1
 #include "vita/vita_audio.h"
-#undef steady_clock
-
-int sceAudioOutOpenPort(int kind, int frames, int rate, int mode) {
-    assert(kind == SCE_AUDIO_OUT_PORT_TYPE_MAIN && frames == 1024);
-    assert(rate == 48000 && mode == SCE_AUDIO_OUT_MODE_STEREO);
-    ++fake::opens;
-    return 7;
-}
-int sceAudioOutSetVolume(int port, SceAudioOutChannelFlag flags, int* volume) {
-    assert(port == 7 && int(flags) == 3);
-    assert(volume[0] == SCE_AUDIO_VOLUME_0DB && volume[1] == SCE_AUDIO_VOLUME_0DB);
-    return 0;
-}
-int sceAudioOutOutput(int port, const void* data) {
-    assert(port == 7 && data);
-    const auto* samples = static_cast<const int16_t*>(data);
-    fake::last_pcm.assign(samples, samples + 2048);
-    ++fake::outputs;
-    fake::now_us += 1000; // Deliberately shorter than the 15ms throttle interval.
-    return 0;
-}
-int sceAudioOutReleasePort(int port) {
-    assert(port == 7);
-    ++fake::releases;
-    return 0;
-}
 
 using Engine = j2me_audio::Engine;
 using Sink = j2me_audio::VitaAudioSink;
@@ -106,12 +51,13 @@ static uint64_t frame(const Engine& engine, int handle) {
     return 0;
 }
 static bool silent() {
-    return std::all_of(fake::last_pcm.begin(), fake::last_pcm.end(), [](int16_t x) { return x == 0; });
+    const auto pcm = fake::samples();
+    return std::all_of(pcm.begin(), pcm.end(), [](int16_t x) { return x == 0; });
 }
 struct Fixture {
     Engine engine;
     Sink sink;
-    Fixture() { assert(sink.init() == 0); }
+    Fixture() { fake::autoOutput(true); assert(sink.init() == 0); }
     int load(size_t frames, int16_t sample = 12000) {
         std::string error;
         const int handle = engine.load(wav(frames, sample), "audio/wav", error);
@@ -119,20 +65,20 @@ struct Fixture {
         return handle;
     }
     void submit(bool throttled = false) {
-        const auto before = fake::outputs;
-        const auto begin = fake::now_us;
+        const auto before = fake::outputs();
+        const auto drain = fake::drainCount();
         const auto rendered = sink.diagnostics().render.calls;
         assert((throttled ? sink.pumpThrottled(engine) : sink.pump(engine)) == 0);
-        assert(fake::outputs == before + 1 && fake::now_us == begin + 1000);
+        fake::waitIdle(drain + 1);
+        assert(fake::outputs() == before + 1);
         assert(sink.diagnostics().render.calls == rendered + 1);
     }
     void idle(bool throttled = false) {
-        const auto before = fake::outputs;
-        const auto begin = fake::now_us;
+        const auto before = fake::outputs();
         const auto diag = sink.diagnostics();
         assert(engine.idle());
         assert((throttled ? sink.pumpThrottled(engine) : sink.pump(engine)) == 0);
-        assert(fake::outputs == before && fake::now_us == begin);
+        assert(fake::outputs() == before);
         const auto after = sink.diagnostics();
         assert(after.idle_skips == diag.idle_skips + 1);
         assert(after.render.calls == diag.render.calls && after.output.calls == diag.output.calls);
@@ -168,8 +114,7 @@ static void inactive_sources() {
     f.idle();
     const auto diag = f.sink.diagnostics();
     assert(diag.render.calls == 1 && diag.output.calls == 1 && diag.pump.calls == 1);
-    assert(diag.output.total_us == 1000 && diag.output.max_us == 1000);
-    assert(diag.pump.total_us == 1000 && diag.errors == 0);
+    assert(diag.drain.calls == 1 && diag.errors == 0);
 }
 
 static void silent_and_muted_sources() {
@@ -180,7 +125,6 @@ static void silent_and_muted_sources() {
         f.submit(true);
         assert(silent() && frame(f.engine, handle) == 1024);
         assert(f.engine.state(handle) == Engine::Started && !f.engine.pendingEnds());
-        fake::now_us += 15000;
         f.submit(true);
         assert(silent() && frame(f.engine, handle) == 1536);
         f.ended_once(handle);
@@ -261,18 +205,15 @@ static void loops_and_rates() {
     }
 }
 
-static void throttle_and_reactivation() {
+static void lifecycle_and_reactivation() {
     Fixture f;
     const int handle = f.load(48000);
     assert(f.engine.start(handle));
     f.submit(true);
-    // The normal active throttle is still effective, with no player progress.
-    const auto before = fake::outputs;
-    const auto skips = f.sink.diagnostics().throttle_skips;
-    assert(f.sink.pumpThrottled(f.engine) == 0 && fake::outputs == before);
+    // Device ownership, not a 15ms software timer, now paces refills. Bounded
+    // backpressure while Output blocks is covered by vita_audio_test.py.
     assert(frame(f.engine, handle) == 1024);
-    assert(f.sink.diagnostics().throttle_skips == skips + 1);
-    // Observe idle after stopping, then restart within 1ms of the old submit.
+    // Observe idle after stopping, then restart without a wall-clock deadline.
     assert(f.engine.stop(handle));
     f.idle(true);
     assert(f.engine.start(handle));
@@ -294,9 +235,9 @@ static void throttle_and_reactivation() {
     // Sink suspension bypasses its idle check: transitions must reset pacing.
     assert(f.sink.suspend(f.engine, true) == 0 && f.engine.paused());
     const auto suspended_diag = f.sink.diagnostics();
-    const auto suspended_outputs = fake::outputs;
+    const auto suspended_outputs = fake::outputs();
     assert(f.sink.pump(f.engine) == 0 && f.sink.pumpThrottled(f.engine) == 0);
-    assert(fake::outputs == suspended_outputs && frame(f.engine, handle) == 4096);
+    assert(fake::outputs() == suspended_outputs && frame(f.engine, handle) == 4096);
     assert(f.sink.diagnostics().idle_skips == suspended_diag.idle_skips);
     assert(f.sink.suspend(f.engine, false) == 0 && !f.engine.paused());
     f.submit(true);
@@ -316,23 +257,61 @@ static void throttle_and_reactivation() {
     assert(f.sink.reset(f.engine) == 0 && f.engine.paused());
     const int paused_replacement = f.load(48000);
     assert(f.engine.start(paused_replacement));
-    const auto outputs_before_resume = fake::outputs;
-    assert(f.sink.pumpThrottled(f.engine) == 0 && fake::outputs == outputs_before_resume);
+    const auto outputs_before_resume = fake::outputs();
+    assert(f.sink.pumpThrottled(f.engine) == 0 && fake::outputs() == outputs_before_resume);
     assert(frame(f.engine, paused_replacement) == 0);
     assert(f.sink.suspend(f.engine, false) == 0 && !f.engine.paused());
     f.submit(true);
     assert(frame(f.engine, paused_replacement) == 1024);
-    // All transitions occurred below the original 15ms interval: no wall sleep.
+    // No artificial clock/sleeps: all submissions synchronize on SDK ownership.
     assert(f.sink.diagnostics().errors == 0);
+}
+
+static void budgeted_real_engine() {
+    {
+        Fixture f; fake::autoOutput(false);
+        const int handle = f.load(48000);
+        assert(f.engine.start(handle));
+        const auto before = fake::outputs();
+        assert(f.sink.refillBudgeted(f.engine, 1000000, 2) == 0);
+        fake::waitEntered(before + 1);
+        assert(frame(f.engine, handle) == 2048);
+        assert(f.sink.refillBudgeted(f.engine, 1000000, 3) == 0);
+        assert(frame(f.engine, handle) == 3072 && f.sink.queuedBuffers() == 3);
+        for (int i = 0; i < 10; ++i) assert(f.sink.refillBudgeted(f.engine) == 0);
+        assert(frame(f.engine, handle) == 3072 && !f.engine.pendingEnds());
+        assert(f.sink.diagnostics().budget_blocks == 3);
+        auto release = fake::releaseOnJoin();
+        assert(f.sink.suspend(f.engine, true) == 0); release.join();
+        assert(f.sink.refillBudgeted(f.engine) == 0 && frame(f.engine, handle) == 3072);
+    }
+    {
+        Fixture f; fake::autoOutput(false);
+        const int handle = f.load(1500, 0);
+        assert(f.engine.start(handle));
+        // A budgeted multi-render observes real Engine completion between blocks;
+        // no third silence block, callbacks or pending-end dispatch occur here.
+        const auto before = fake::outputs();
+        assert(f.sink.refillBudgeted(f.engine, 1000000, 3) == 0);
+        fake::waitEntered(before + 1);
+        assert(frame(f.engine, handle) == 1500 && f.engine.idle());
+        assert(f.sink.diagnostics().budget_blocks == 2 && f.engine.pendingEnds());
+        assert(f.sink.refillBudgeted(f.engine) == 0 && f.engine.pendingEnds());
+        int ended = -1;
+        assert(f.engine.pollEnd(ended) && ended == handle && !f.engine.pollEnd(ended));
+        auto release = fake::releaseOnJoin();
+        assert(f.sink.shutdown() == 0); release.join();
+    }
 }
 
 int main() {
     inactive_sources();
     silent_and_muted_sources();
     loops_and_rates();
-    throttle_and_reactivation();
+    lifecycle_and_reactivation();
+    budgeted_real_engine();
     assert(fake::opens == fake::releases);
-    std::cout << "Vita idle integration: PASS (real Engine, silent/muted progress, finite ends, loops/rates, lifecycle throttle)\n";
+    std::cout << "Vita idle integration: PASS (real Engine, silent/muted progress, finite ends, loops/rates, native lifecycle)\n";
 }
 """
 
@@ -341,9 +320,7 @@ def main():
     src = Path(__file__).resolve().parents[1] / "src"
     with tempfile.TemporaryDirectory(prefix="vita-audio-idle-") as directory:
         temporary = Path(directory)
-        sdk = temporary / "psp2"
-        sdk.mkdir()
-        (sdk / "audioout.h").write_text(SDK_HEADER, encoding="utf-8")
+        write_sdk(temporary)
         unit = temporary / "vita_audio_idle.cpp"
         unit.write_text(UNIT, encoding="utf-8")
         binary = temporary / "vita_audio_idle"
@@ -351,8 +328,9 @@ def main():
             "-std=c++17", "-fno-exceptions", "-O2", "-pthread",
             "-I" + str(temporary), "-I" + str(src), str(unit), "-o", str(binary),
         ]
+        command[1:1] = shlex.split(os.environ.get("VITA_AUDIO_TEST_FLAGS", ""))
         subprocess.run(command, check=True)
-        subprocess.run([str(binary)], check=True)
+        subprocess.run([str(binary)], check=True, timeout=30)
 
 
 if __name__ == "__main__":

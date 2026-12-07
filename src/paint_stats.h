@@ -7,6 +7,10 @@
 struct PaintStatsWindow {
     int64_t elapsed_us = 0, paint_us = 0, paint_max_us = 0, worker_us = 0;
     uint64_t canvas_paints = 0, gamecanvas_flushes = 0, over_60hz = 0, over_30hz = 0;
+    // R94: bytecode ops executed while inside a canvas paint callback; the
+    // interpreter dispatch counter is cumulative, so this is the per-window
+    // share that tells paint-time compute from update-time compute.
+    uint64_t ops_in_paint = 0;
     double canvas_fps() const { return elapsed_us > 0 ? canvas_paints * 1000000.0 / elapsed_us : 0; }
     double draw_fps() const { return elapsed_us > 0 ? (canvas_paints + gamecanvas_flushes) * 1000000.0 / elapsed_us : 0; }
     double paint_avg_ms() const { return canvas_paints ? paint_us / (1000.0 * canvas_paints) : 0; }
@@ -29,6 +33,7 @@ struct CanvasPaintStats {
         pending.over_30hz += duration_us > 1000000 / 30;
     }
     void worker_elapsed(int64_t duration_us) { pending.worker_us += std::max<int64_t>(0, duration_us); }
+    void paint_ops(uint64_t ops) { pending.ops_in_paint += ops; }
     bool ready(int64_t now_us) const { return now_us - window_start_us >= 1000000; }
     PaintStatsWindow take(int64_t now_us, int draw_count) {
         PaintStatsWindow result = pending;

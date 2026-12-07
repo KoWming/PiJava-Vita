@@ -29,13 +29,17 @@ static uint32_t decode_pixel(ArrayStorage& a,size_t o,int fmt){
 static bool convert(int data,int start,int count,int fmt){
     if(!VMS_RS(g_m3g_prep241_enabled))return false;Probe p(Convert,count);
     auto* a=m3g_array(data,"[I",0);if(!bpp(fmt)||!range(a,start,count))return false;
-    for(int i=0;i<count;++i){uint32_t v=uint32_t(a->get(start+i).i);
+    int32_t line[MaxPixels];
+    if(!a->read_ints(size_t(start),line,size_t(count)))return false;
+    for(int i=0;i<count;++i){uint32_t v=uint32_t(line[i]);
         if(fmt==96)v&=0xff000000u;
         else if(fmt==97||fmt==98){uint32_t l=(((v>>16)&255)+((v>>8)&255)+(v&255))/3;
             v=(fmt==97?0xff000000u:v&0xff000000u)|l*0x010101u;}
         else if(fmt==99)v|=0xff000000u;
-        a->set(start+i,Value::of_i(int_bits(v)));
-    }p.ok=true;return true;
+        line[i]=int32_t(v);
+    }
+    if(!a->write_ints(size_t(start),line,size_t(count)))return false;
+    p.ok=true;return true;
 }
 static bool decode(int source,int src_offset,int palette,int destination,int dst_offset,int count,int fmt,bool opaque){
     if(!VMS_RS(g_m3g_prep241_enabled))return false;Probe p(palette?Palette:Decode,count);
@@ -51,9 +55,11 @@ static bool decode(int source,int src_offset,int palette,int destination,int dst
     // exception order of the reference rather than masking malformed resources.
     if(pal)for(int i=0;i<count;++i){size_t o=(uint32_t(src->get(src_offset+i).i)&255u)*channels;
         if(o+channels>pal->size())return false;}
+    int32_t line[MaxPixels];
     for(int i=0;i<count;++i){size_t o=pal?(uint32_t(src->get(src_offset+i).i)&255u)*channels:size_t(src_offset)+size_t(i)*channels;
         uint32_t v=decode_pixel(pal?*pal:*src,o,fmt);if(pal&&opaque)v|=0xff000000u;
-        dst->set(dst_offset+i,Value::of_i(int_bits(v)));}
+        line[i]=int32_t(v);}
+    if(!dst->write_ints(size_t(dst_offset),line,size_t(count)))return false;
     p.ok=true;return true;
 }
 static bool mip_row(int source,int destination,int y){
@@ -71,12 +77,15 @@ static bool mip_row(int source,int destination,int y){
     auto* dst=m3g_array(m3g_ref(destination,"image","[I"),"[I",size_t(dw)*dh);
     if(!src||!dst||src==dst)return false;
     const int sy=y*2,sy2=std::min(sy+1,sh-1);p.count=dw;
+    int32_t line[MaxPixels];
     for(int x=0;x<dw;++x){int sx=x*2,sx2=std::min(sx+1,sw-1);
         uint32_t a=uint32_t(src->get(size_t(sy)*sw+sx).i),b=uint32_t(src->get(size_t(sy)*sw+sx2).i);
         uint32_t c=uint32_t(src->get(size_t(sy2)*sw+sx).i),d=uint32_t(src->get(size_t(sy2)*sw+sx2).i),out=0;
         for(unsigned s:{0u,8u,16u,24u})out|=(( ((a>>s)&255)+((b>>s)&255)+((c>>s)&255)+((d>>s)&255)+2)>>2)<<s;
-        dst->set(size_t(y)*dw+x,Value::of_i(int_bits(out)));
-    }p.ok=true;return true;
+        line[x]=int32_t(out);
+    }
+    if(!dst->write_ints(size_t(y)*dw,line,size_t(dw)))return false;
+    p.ok=true;return true;
 }
 static void report(){const char* names[]={"convert","decode","palette","mipmap"};
     std::string s="M3GPREP schema=1 enabled="+std::to_string(VMS_RS(g_m3g_prep241_enabled));

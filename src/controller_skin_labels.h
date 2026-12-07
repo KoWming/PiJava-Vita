@@ -32,6 +32,16 @@ inline const std::array<Anchor,16>& game_layout(int bezel){
                 l.x=center-width/2;r.x=1280-center-width/2;l.w=r.w=width;
                 l.y=r.y=(l.y+r.y)/2;l.h=r.h=std::max(l.h,r.h);
             }
+#if defined(J2ME_HOST_VITA)
+            // Align face-button anchors to the PS Vita diamond:
+            // top=△(Y), left=□(X), right=○(B), bottom=×(A).
+            for(auto& a:skin){
+                if(a.input==host_keymap::X){a.input=host_keymap::Y;a.tag="△";}
+                else if(a.input==host_keymap::Y){a.input=host_keymap::X;a.tag="□";}
+                else if(a.input==host_keymap::A){a.input=host_keymap::B;a.tag="○";}
+                else if(a.input==host_keymap::B){a.input=host_keymap::A;a.tag="×";}
+            }
+#endif
             for(auto& a:skin)if(a.input==host_keymap::A||a.input==host_keymap::B||a.input==host_keymap::X||a.input==host_keymap::Y){a.y-=10;a.h+=20;}
         }
         // Independent centers traced on the decoded, unchanged J2SJ artwork.

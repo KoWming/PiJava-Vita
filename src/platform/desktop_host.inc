@@ -41,20 +41,40 @@ int main(int argc, char** argv) {
     launch_class(main_class, rms_identity, import_legacy);
     if(r4::state.active){r4_run_loop();p7::pool().shutdown();return 0;}
     const int64_t diagnostic_started_us=paint_clock_us();
+    // Diagnostic-only key list: comma-separated phone codes, negatives allowed
+    // (e.g. -6 = left softkey). Press-only, applied before the frame loop.
     if (const char* ks = std::getenv("J2ME_KEYS")) {
-        int code = 0; bool num = false;
-        for (const char* p = ks;; ++p) {
-            if (*p >= '0' && *p <= '9') { code = code * 10 + (*p - '0'); num = true; }
-            else {
-                if (num) { if (code >= 0 && code < 31) VMS_PLAT(g_key_states) |= 1 << code; dispatch_key(code, false); }
-                code = 0; num = false;
-                if (*p == 0) break;
-            }
+        std::string list = ks; size_t pos = 0;
+        while (pos < list.size()) {
+            size_t comma = list.find(',', pos); if (comma == std::string::npos) comma = list.size();
+            int code = std::atoi(list.substr(pos, comma - pos).c_str());
+            if (code) { if (code >= 0 && code < 31) VMS_PLAT(g_key_states) |= 1 << code; dispatch_key(code, false); }
+            pos = comma + 1;
+        }
+    }
+    // Diagnostic-only timed presses: "frame:code[,frame:code...]", press+release
+    // at the given frame index, mirroring the device cold-entry scripts.
+    std::vector<std::pair<int,int>> timed_keys;
+    if (const char* tk = std::getenv("J2ME_KEY_FRAMES")) {
+        std::string list = tk; size_t pos = 0;
+        while (pos < list.size()) {
+            size_t comma = list.find(',', pos); if (comma == std::string::npos) comma = list.size();
+            std::string item = list.substr(pos, comma - pos);
+            size_t colon = item.find(':');
+            if (colon != std::string::npos) timed_keys.emplace_back(std::atoi(item.substr(0, colon).c_str()), std::atoi(item.substr(colon + 1).c_str()));
+            pos = comma + 1;
         }
     }
     if (const char* env = std::getenv("J2ME_FRAMES")) {
         int n = std::atoi(env);
         for (int i = 0; i < n; ++i) {
+            for (const auto& kv : timed_keys) if (kv.first == i) {
+                const bool tracked = kv.second >= 0 && kv.second < 31;
+                if (tracked) VMS_PLAT(g_key_states) |= 1 << kv.second;
+                dispatch_key(kv.second, false);
+                if (tracked) VMS_PLAT(g_key_states) &= ~(1 << kv.second);
+                dispatch_key(kv.second, true);
+            }
             int64_t begin = monotonic_ms();
             if (!sched_legacy()) {
                 // P2.6: same scheduler core as Switch; this frontend supplies only sleeps and a 16 ms "vsync".

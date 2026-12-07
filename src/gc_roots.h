@@ -43,7 +43,13 @@ template <class V> static inline void platform_roots(V&) {}
 template <class V> static inline void render_roots(V& v) {
     v.ref(VMS_RS(g_shown)); v.ref(VMS_RS(g_alert_return)); v.ref(VMS_RS(g_current)); v.ref(VMS_RS(g_display));
 }
+// Optional scalar observer label. Visitors without category() retain the same API.
+template<class V> static inline auto category(V& v,unsigned n,int) -> decltype(v.category(n),void()) { v.category(n); }
+template<class V> static inline void category(V&,unsigned,long) {}
 template <class V> static inline void all_roots(V& v) {
-    diag_roots(v); natives_roots(v); classes_roots(v); heap_roots(v); exec_roots(v); platform_roots(v); render_roots(v);
+    category(v,0,0); diag_roots(v); category(v,1,0); natives_roots(v);
+    category(v,2,0); classes_roots(v); category(v,3,0); heap_roots(v);
+    category(v,4,0); exec_roots(v); category(v,5,0); platform_roots(v);
+    category(v,6,0); render_roots(v);
 }
 }  // namespace j2me_gc

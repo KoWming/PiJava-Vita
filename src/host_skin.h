@@ -58,45 +58,70 @@ inline bool load_file(const char* filename, Pixels& pixels, std::string& error) 
             error = "invalid header";
         }
     }
-    // One persistent 3.52 MiB texture; decode one bounded 640x720 JPEG at a
-    // time. Each JPEG/input/RGB/alpha temporary dies before the next half.
-    if (ok) pixels.resize(pixel_count);
+    // One persistent 3.52 MiB texture; read both bounded 640x720 JPEG halves
+    // upfront, then decode across 2 worker cores when p7::pool is active.
+    std::vector<uint8_t> half_bytes[2];
     for (int half = 0; ok && half < 2; ++half) {
-        std::vector<uint8_t> bytes(lengths[half]);
-        if (std::fread(bytes.data(), 1, bytes.size(), input) != bytes.size()) {
+        half_bytes[half].resize(lengths[half]);
+        if (std::fread(half_bytes[half].data(), 1, half_bytes[half].size(), input) != half_bytes[half].size()) {
             ok = false;
             error = "short jpeg payload";
             break;
         }
         // Unlike generic Java JPEG resources, skin streams end exactly at EOI.
-        if (bytes.size() < 4 || bytes[bytes.size() - 2] != 0xff || bytes.back() != 0xd9) {
+        if (half_bytes[half].size() < 4 ||
+            half_bytes[half][half_bytes[half].size() - 2] != 0xff ||
+            half_bytes[half].back() != 0xd9) {
             ok = false;
             error = "jpeg missing terminal EOI";
             break;
-        }
-        std::vector<uint8_t> rgb, alpha;
-        int w = 0, h = 0;
-        if (!j2me_image::decode_jpeg(bytes, rgb, alpha, w, h, error)) {
-            ok = false;
-            break;
-        }
-        if (w != half_width || h != host_menu::height) {
-            ok = false;
-            error = "invalid jpeg half dimensions";
-            break;
-        }
-        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
-            const int dst_x = half * half_width + x;
-            const bool game = dst_x >= host_menu::game_x && dst_x < host_menu::game_x + host_menu::game_width &&
-                              y >= host_menu::game_y && y < host_menu::game_y + host_menu::game_height;
-            const size_t src = (size_t(y) * w + x) * 3;
-            pixels[size_t(y) * host_menu::width + dst_x] = game ? host_menu::color(0) :
-                (0xff000000u | uint32_t(rgb[src]) | (uint32_t(rgb[src + 1]) << 8) | (uint32_t(rgb[src + 2]) << 16));
         }
     }
     if (ok && std::fgetc(input) != EOF) { ok = false; error = "trailing bytes"; }
     if (std::ferror(input)) { ok = false; error = "read failed"; }
     if (std::fclose(input) != 0) { ok = false; error = "close failed"; }
+    if (ok) {
+        pixels.resize(pixel_count);
+        auto decode_one_half = [&](int half, std::string& half_err) -> bool {
+            std::vector<uint8_t> rgb, alpha;
+            int w = 0, h = 0;
+            if (!j2me_image::decode_jpeg(half_bytes[half], rgb, alpha, w, h, half_err)) return false;
+            std::vector<uint8_t>().swap(half_bytes[half]);
+            if (w != half_width || h != host_menu::height) {
+                half_err = "invalid jpeg half dimensions";
+                return false;
+            }
+            for (int y = 0; y < h; ++y) {
+                uint32_t* const drow = pixels.data() + size_t(y) * host_menu::width + half * half_width;
+                const bool game_row = y >= host_menu::game_y && y < host_menu::game_y + host_menu::game_height;
+                for (int x = 0; x < w; ++x) {
+                    const int dst_x = half * half_width + x;
+                    const bool game = game_row && dst_x >= host_menu::game_x &&
+                                      dst_x < host_menu::game_x + host_menu::game_width;
+                    const size_t src = (size_t(y) * w + x) * 3;
+                    drow[x] = game ? host_menu::color(0) :
+                        (0xff000000u | uint32_t(rgb[src]) | (uint32_t(rgb[src + 1]) << 8) | (uint32_t(rgb[src + 2]) << 16));
+                }
+            }
+            return true;
+        };
+#if defined(J2ME_P7_WORKER_H)
+        if (p7::pool().enabled()) {
+            bool half_ok[2] = {false, false};
+            std::string half_err[2];
+            p7::pool().parallel_3way([&](int band) {
+                if (band < 2) half_ok[band] = decode_one_half(band, half_err[band]);
+            });
+            if (!half_ok[0]) { ok = false; error = half_err[0]; }
+            else if (!half_ok[1]) { ok = false; error = half_err[1]; }
+        } else
+#endif
+        {
+            for (int half = 0; ok && half < 2; ++half) {
+                if (!decode_one_half(half, error)) ok = false;
+            }
+        }
+    }
     if (!ok) release(pixels);
     return ok;
 }

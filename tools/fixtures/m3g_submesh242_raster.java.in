@@ -1,0 +1,462 @@
+// HOST-ONLY fixture for the A2 submesh242 raster gate.
+// The raster section of Graphics3D.renderSubmesh is inserted verbatim by the
+// driver, together with the real renderTriangleHalf and TexturingMode bodies.
+// GPL-3.0-or-later; extracted production code retains its original license.
+import java.io.*;
+import java.util.*;
+
+strictfp class Graphics3D {
+    static DataOutputStream inputs, reference, initials;
+    static int paintPixel = 0x91725364;
+    static byte ACTIVE_TEXTURE_UNITS;
+    static float dwdx, dwdy;
+    static final int DITHER = 4, NUM_TEXTURE_UNITS = 4;
+    int hints, canvasWidth = 24, canvasHeight = 14, originX = 1, originY = 1;
+    int viewx = 0, viewy = 0, vieww = 20, viewh = 16;
+    int viewClipL = 3, viewClipR = 21, viewClipT = 2, viewClipB = 12;
+    int currAlphaFactor = 256;
+    boolean depthEnabled = true;
+    float near = 1.0f, far = 10.0f;
+    int[] rasterData = new int[24 * 14 + 1];
+    short[] depthBuffer = new short[rasterData.length];
+    float xTop, yTop, zTop, xMidL, yMid, zMidL, xMidR, zMidR, xBot, yBot, zBot, pwTop, pwMidL, pwMidR, pwBot;
+    float aStepX = .25f, rStepX = 2.125f, gStepX = -.75f, bStepX = 1.375f;
+    float aStepY = -.5f, rStepY = .625f, gStepY = 1.25f, bStepY = -.25f;
+    int deltaA, deltaR, deltaG, deltaB, stepA, stepR, stepG, stepB;
+    int yStart, yEnd;
+    float rHorizon;
+    final float[] coX = new float[3], coZ = new float[3], coW = new float[3];
+    final float[][] coS = new float[4][3], coT = new float[4][3];
+    final float[] sL = new float[4], tL = new float[4], dsL_dy = new float[4], dtL_dy = new float[4];
+    final float[] sTop = new float[4], tTop = new float[4], sMidL = new float[4], tMidL = new float[4];
+    final float[] sMidR = new float[4], tMidR = new float[4], sBot = new float[4], tBot = new float[4];
+    static final float[] curS = new float[4], curT = new float[4], stepS = new float[4], stepT = new float[4];
+    static final float[] sStepX = new float[4], tStepX = new float[4], sStepY = new float[4], tStepY = new float[4];
+    static final boolean[] texRepeatS = new boolean[4], texRepeatT = new boolean[4];
+    static final Texture2D[] textures = new Texture2D[4];
+    static final Graphics3DPipelines.TextureBlender[] texBlenders = new Graphics3DPipelines.TextureBlender[4];
+    static final Graphics3DPipelines.TextureWrapper[] texWrappers = new Graphics3DPipelines.TextureWrapper[4];
+    static final Graphics3DPipelines.MipmapMode[] mipModes = new Graphics3DPipelines.MipmapMode[4];
+    static final TextureFilter[] texFilter = new TextureFilter[4];
+    static final float[] INV_SPAN_TABLE = new float[33];
+    static { for (int i = 1; i < 33; i++) INV_SPAN_TABLE[i] = M3GMath.fastReciprocal((float) i); }
+    Graphics3DPipelines.CompositingBlender compBlender;
+    TexturingMode texMode;
+    CompositingMode defaultCompositing;
+    Appearance appearance;
+    VertexBuffer vertices;
+    final Transform tr = new Transform();
+    /* EXTRACTED_METHODS */
+    /* EXTRACTED_TEXTURES */
+
+    boolean isDepthBufferEnabled() { return depthEnabled; }
+    private boolean _drawTriangle(Triangle tri, Appearance a, int c, boolean hc, boolean ht, boolean pc) { return false; }
+    private void rasterSection(Triangle[] trisScreen, int[] renderableTriangles,
+        CompositingMode compositingMode, Appearance appearance, VertexBuffer vertices,
+        boolean hasTexture, Fog fog, float invFogDiv, boolean perspectiveCorrection) {
+    /* EXTRACTED_RASTER */
+    }
+
+    static Graphics3DPipelines.TextureBlender getTextureBlenderFromKind(int kind) {
+        switch (kind) {
+            case 0: return Graphics3DPipelines.TextureBlenders.PASSTHROUGH;
+            case 1: return Graphics3DPipelines.TextureBlenders.REPLACE_ALPHA;
+            case 2: return Graphics3DPipelines.TextureBlenders.ADD_RGB;
+            case 3: return Graphics3DPipelines.TextureBlenders.ADD_RGBA;
+            case 4: return Graphics3DPipelines.TextureBlenders.ALPHA_MUL;
+            case 5: return Graphics3DPipelines.TextureBlenders.BLEND_RGBA;
+            case 6: return Graphics3DPipelines.TextureBlenders.BLEND_RGB;
+            case 7: return Graphics3DPipelines.TextureBlenders.DECAL_RGBA;
+            case 8: return Graphics3DPipelines.TextureBlenders.MODULATE_RGBA;
+            default: return Graphics3DPipelines.TextureBlenders.MODULATE_RGB;
+        }
+    }
+
+    static int identity(Object value, Object[] known) {
+        if (value == null) return 0;
+        for (int i = 0; i < known.length; i++) if (value == known[i]) return i + 1;
+        throw new AssertionError("unmapped singleton");
+    }
+
+    static void putArray(DataOutputStream out, float[] a) throws IOException {
+        out.writeInt(a.length); for (float f : a) out.writeFloat(f);
+    }
+
+    static void writeFloat(DataOutputStream out, float f) throws IOException { out.writeFloat(f); }
+
+    static Image2D makeImage(int w, int h, int unit, int level) {
+        Image2D im = new Image2D();
+        im.fixtureLevel = level; im.width = w; im.height = h;
+        im.widthShift = 31 - Integer.numberOfLeadingZeros(w);
+        im.isPOT = (w & (w - 1)) == 0 && (h & (h - 1)) == 0;
+        im.image = new int[w * h];
+        int[] alpha = {0, 64, 128, 255};
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+            int a = alpha[(x + 2 * y + unit + level) & 3];
+            int r = (x * 41 + level * 67 + unit * 23) & 255;
+            int g = (y * 53 + level * 29 + unit * 37) & 255;
+            int b = (x * 17 + y * 31 + level * 91 + unit * 11) & 255;
+            im.image[y * w + x] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+        return im;
+    }
+
+    void seedArrays(int units) {
+        for (int u = 0; u < 4; u++) {
+            sL[u] = 0.125f * u + 0.5f; tL[u] = -0.375f * u + 0.25f;
+            dsL_dy[u] = 0.03125f * (u + 1); dtL_dy[u] = -0.015625f * (u + 1);
+            curS[u] = 0.37f + 0.125f * u; curT[u] = -0.25f + 0.0625f * u;
+            stepS[u] = 0.0078125f * (u + 1); stepT[u] = -0.00390625f * (u + 1);
+            sStepX[u] = 0.5f + 0.125f * u; tStepX[u] = 0.25f - 0.0625f * u;
+            sStepY[u] = -0.125f + 0.03125f * u; tStepY[u] = 0.0625f + 0.015625f * u;
+        }
+        dwdx = 0.035f; dwdy = -0.0175f;
+        aStepX = .25f; rStepX = 2.125f; gStepX = -.75f; bStepX = 1.375f;
+        aStepY = -.5f; rStepY = .625f; gStepY = 1.25f; bStepY = -.25f;
+        deltaA = deltaR = deltaG = deltaB = 0;
+        paintPixel = 0x91725364;
+    }
+
+    void configureCase(Scene s) {
+        hints = s.hints; canvasWidth = s.canvasW; canvasHeight = s.canvasH;
+        originX = s.originX; originY = s.originY; viewx = s.viewx; viewy = s.viewy;
+        vieww = s.vieww; viewh = s.viewh;
+        viewClipL = s.clipL; viewClipR = s.clipR; viewClipT = s.clipT; viewClipB = s.clipB;
+        currAlphaFactor = s.currAlpha; near = s.near; far = s.far; depthEnabled = s.depthEnabled;
+        ACTIVE_TEXTURE_UNITS = (byte) s.units;
+        Arrays.fill(Image2D.sampledLevels, 0);
+        compBlender = s.blending == CompositingMode.ALPHA ? Graphics3DPipelines.CompositingBlenders.ALPHA
+            : s.blending == CompositingMode.ALPHA_ADD ? Graphics3DPipelines.CompositingBlenders.ALPHA_ADD
+            : s.blending == CompositingMode.MODULATE ? Graphics3DPipelines.CompositingBlenders.MODULATE
+            : s.blending == CompositingMode.MODULATE_X2 ? Graphics3DPipelines.CompositingBlenders.MODULATE_X2
+            : Graphics3DPipelines.CompositingBlenders.PASSTHROUGH;
+        for (int u = 0; u < s.units; u++) {
+            Texture2D t = new Texture2D();
+            t.blendColor = s.texBlendColor[u];
+            t.mipmaps = new Image2D[s.texMipCount[u]];
+            for (int l = 0; l < t.mipmaps.length; l++) {
+                t.mipmaps[l] = makeImage(s.texW[u][l], s.texH[u][l], u, l);
+            }
+            t.texImage = t.mipmaps[0]; textures[u] = t;
+            texRepeatS[u] = s.texWrapKind[u] == 0; texRepeatT[u] = s.texWrapKind[u] == 0;
+            texWrappers[u] = s.texWrapKind[u] == 0 ? Graphics3DPipelines.TextureWrappers.POT_REPEAT
+                : s.texWrapKind[u] == 1 ? Graphics3DPipelines.TextureWrappers.CLAMP
+                : Graphics3DPipelines.TextureWrappers.NPOT_REPEAT;
+            texFilter[u] = s.texFilterKind[u] == 1 ? TextureFilters.BILINEAR : TextureFilters.NEAREST;
+            mipModes[u] = s.texMipKind[u] == 0 ? null
+                : s.texMipKind[u] == 1 ? Graphics3DPipelines.MipmapModes.NEAREST
+                : Graphics3DPipelines.MipmapModes.LINEAR;
+            texBlenders[u] = getTextureBlenderFromKind(s.texBlendKind[u]);
+        }
+        texMode = getTexturingMode();
+        for (int i = 0; i < rasterData.length; i++) {
+            rasterData[i] = 0x6D000000 | ((i * 193 + 0x468AC1) & 0xFFFFFF);
+            depthBuffer[i] = (short) (i % 5 == 0 ? 45 : 32767);
+        }
+        seedArrays(s.units);
+        appearance = new Appearance();
+        appearance.fog = s.fogPresent ? new Fog(s.fogMode, s.fogNear, s.fogFar, s.fogDensity, s.fogColor) : null;
+        appearance.compositingMode = new CompositingMode(s.blending, s.depthTest, s.depthWrite,
+            s.colorWrite, s.alphaThreshold, s.depthUnits, s.depthFactor);
+        vertices = new VertexBuffer(); vertices.defaultColor = s.defColor;
+        defaultCompositing = appearance.compositingMode;
+    }
+
+    static void writeSceneMeta(DataOutputStream out, Scene s) throws IOException {
+        out.writeInt(s.canvasW); out.writeInt(s.canvasH);
+        out.writeInt(s.originX); out.writeInt(s.originY); out.writeInt(s.viewx); out.writeInt(s.viewy);
+        out.writeInt(s.clipL); out.writeInt(s.clipR); out.writeInt(s.clipT); out.writeInt(s.clipB);
+        out.writeInt(s.hints); out.writeInt(s.currAlpha); out.writeInt(s.depthEnabled ? 1 : 0);
+        out.writeInt(s.near == 0 ? 0 : Float.floatToRawIntBits(s.near));
+        out.writeInt(Float.floatToRawIntBits(s.far));
+        out.writeInt(s.depthTest ? 1 : 0); out.writeInt(s.depthWrite ? 1 : 0); out.writeInt(s.colorWrite ? 1 : 0);
+        out.writeInt(s.blending); out.writeInt(Float.floatToRawIntBits(s.alphaThreshold));
+        out.writeInt(Float.floatToRawIntBits(s.depthUnits)); out.writeInt(Float.floatToRawIntBits(s.depthFactor));
+        out.writeInt(s.fogPresent ? 1 : 0); out.writeInt(s.fogMode); out.writeInt(s.fogColor);
+        out.writeInt(Float.floatToRawIntBits(s.fogNear)); out.writeInt(Float.floatToRawIntBits(s.fogFar));
+        out.writeInt(Float.floatToRawIntBits(s.fogDensity));
+        out.writeInt(s.perspective ? 1 : 0); out.writeInt(s.units); out.writeInt(s.hasTexture ? 1 : 0);
+        out.writeInt(s.vertexColors ? 1 : 0); out.writeInt(s.defColor);
+        out.writeInt(s.tris.length);
+        out.writeInt(s.vieww); out.writeInt(s.viewh);
+    }
+
+    void writeNativeInput(DataOutputStream out, Scene s) throws IOException {
+        out.writeUTF(s.name);
+        writeSceneMeta(out, s);
+        for (Triangle t : s.tris) {
+            for (float f : t.v) out.writeFloat(f);
+            for (float f : t.invW) out.writeFloat(f);
+            for (int u = 0; u < s.units; u++) for (float f : t.t[u]) out.writeFloat(f);
+            for (int c : t.colors) out.writeInt(c);
+        }
+        for (int u = 0; u < s.units; u++) {
+            out.writeInt(s.texMipKind[u]); out.writeInt(s.texFilterKind[u]);
+            out.writeInt(s.texWrapKind[u]); out.writeInt(s.texWrapKind[u]);
+            out.writeInt(s.texBlendKind[u]); out.writeInt(0); out.writeInt(s.texBlendColor[u]);
+            out.writeInt(s.texMipCount[u]);
+            for (int l = 0; l < s.texMipCount[u]; l++) {
+                out.writeInt(s.texW[u][l]); out.writeInt(s.texH[u][l]);
+                Image2D im = s.textures[u].mipmaps[l];
+                for (int p : im.image) out.writeInt(p);
+            }
+        }
+        for (float[] a : new float[][]{sL, tL, dsL_dy, dtL_dy, curS, curT, stepS, stepT,
+                sStepX, tStepX, sStepY, tStepY}) putArray(out, a);
+        out.writeInt(Float.floatToRawIntBits(dwdx)); out.writeInt(Float.floatToRawIntBits(dwdy));
+        for (float f : new float[]{aStepX, rStepX, gStepX, bStepX, aStepY, rStepY, gStepY, bStepY}) out.writeFloat(f);
+        for (int d : new int[]{deltaA, deltaR, deltaG, deltaB}) out.writeInt(d);
+        out.writeInt(paintPixel);
+        out.writeInt(rasterData.length); for (int p : rasterData) out.writeInt(p);
+        out.writeInt(depthBuffer.length); for (short z : depthBuffer) out.writeShort(z);
+        for (float f : tr.matrix) out.writeFloat(f);
+        out.writeInt(INV_SPAN_TABLE.length); for (float f : INV_SPAN_TABLE) out.writeFloat(f);
+    }
+
+    void snapshot(DataOutputStream out) throws IOException {
+        out.writeInt(rasterData.length); for (int p : rasterData) out.writeInt(p);
+        out.writeInt(depthBuffer.length); for (short z : depthBuffer) out.writeShort(z);
+        out.writeInt(paintPixel);
+        for (int v : new int[]{deltaA, deltaR, deltaG, deltaB}) out.writeInt(v);
+        for (float[] a : new float[][]{curS, curT, sL, tL}) for (float f : a) out.writeFloat(f);
+    }
+
+    void runCase(Scene s) throws IOException {
+        configureCase(s);
+        // Native side receives Normalized Device Coordinates; the Java oracle
+        // receives the same triangles after the identical viewport transform.
+        tr.setIdentity();
+        Transform[] textr = new Transform[4];
+        for (int i = 0; i < ACTIVE_TEXTURE_UNITS; i++) { textr[i] = new Transform(); textr[i].setIdentity(); }
+        final float zScale = 0.5f * (this.far - this.near) * 32200.0f;
+        if (zScale != 0.0f) {
+            tr.postScale(vieww * 0.5f, -viewh * 0.5f, zScale);
+            tr.postTranslate(1f, -1f, 1f + (this.near * 32200.0f) / zScale);
+        } else {
+            tr.postScale(vieww * 0.5f, -viewh * 0.5f, 1.0f);
+            tr.postTranslate(1f, -1f, this.near * 32200.0f);
+        }
+        writeNativeInput(inputs, s);
+        Triangle[] tris = new Triangle[s.tris.length];
+        for (int i = 0; i < tris.length; i++) tris[i] = s.tris[i];
+        Triangle.transform(tris, tris.length, tr, textr, s.hasTexture);
+        int[] renderable = new int[]{tris.length};
+        Fog fog = s.fogPresent ? appearance.fog : null;
+        float invFogDiv = fog != null ? M3GMath.fastReciprocal(fog.getFarDistance() - fog.getNearDistance()) : 0.0f;
+        snapshot(initials);
+        try {
+            rasterSection(tris, renderable, appearance.compositingMode, appearance, vertices,
+                s.hasTexture, fog, invFogDiv, s.perspective);
+        } catch (Throwable t) {
+            // A fused-gate scene drives the Java oracle into a coordinate the
+            // native kernels decline (sample_unit returns false instead of
+            // throwing). The gate never compares the reference snapshot of a
+            // decline case; inputs/initials/reference stay aligned per case.
+            System.out.println("JAVA_CASE_EXCEPTION " + s.name + " " + t);
+        }
+        snapshot(reference);
+        System.out.println("JAVA_CASE " + s.name + " tris=" + tris.length);
+    }
+
+    public static void main(String[] argv) throws Exception {
+        DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(argv[0])));
+        inputs = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(argv[1])));
+        reference = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(argv[2])));
+        initials = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(argv[3])));
+        if (in.readInt() != 0x4D335232) throw new IOException("bad scene magic");
+        int cases = in.readInt();
+        inputs.writeInt(0x4D335232); inputs.writeInt(cases);
+        for (int c = 0; c < cases; c++) {
+            Scene s = Scene.read(in);
+            new Graphics3D().runCase(s);
+        }
+        inputs.close(); reference.close(); initials.close();
+        System.out.println("JAVA_REFERENCE_CASES=" + cases);
+    }
+}
+
+class Scene {
+    String name;
+    int canvasW, canvasH, originX, originY, viewx, viewy, vieww, viewh;
+    int clipL, clipR, clipT, clipB, hints, currAlpha;
+    float near, far;
+    boolean depthEnabled, depthTest, depthWrite, colorWrite;
+    float alphaThreshold, depthUnits, depthFactor;
+    int blending;
+    boolean fogPresent; int fogMode, fogColor; float fogNear, fogFar, fogDensity;
+    boolean perspective, hasTexture, vertexColors;
+    int units, defColor;
+    Triangle[] tris;
+    int[] texMipKind = new int[4], texFilterKind = new int[4], texWrapKind = new int[4];
+    int[] texBlendKind = new int[4], texBlendColor = new int[4], texMipCount = new int[4];
+    int[][] texW = new int[4][], texH = new int[4][];
+    Texture2D[] textures = new Texture2D[4];
+
+    static Scene read(DataInputStream in) throws IOException {
+        Scene s = new Scene();
+        s.name = in.readUTF();
+        s.canvasW = in.readInt(); s.canvasH = in.readInt();
+        s.originX = in.readInt(); s.originY = in.readInt();
+        s.viewx = in.readInt(); s.viewy = in.readInt();
+        s.vieww = in.readInt(); s.viewh = in.readInt();
+        s.clipL = in.readInt(); s.clipR = in.readInt(); s.clipT = in.readInt(); s.clipB = in.readInt();
+        s.hints = in.readInt(); s.currAlpha = in.readInt();
+        s.near = Float.intBitsToFloat(in.readInt()); s.far = Float.intBitsToFloat(in.readInt());
+        s.depthEnabled = in.readInt() != 0;
+        s.depthTest = in.readInt() != 0; s.depthWrite = in.readInt() != 0; s.colorWrite = in.readInt() != 0;
+        s.blending = in.readInt();
+        s.alphaThreshold = Float.intBitsToFloat(in.readInt());
+        s.depthUnits = Float.intBitsToFloat(in.readInt());
+        s.depthFactor = Float.intBitsToFloat(in.readInt());
+        s.fogPresent = in.readInt() != 0; s.fogMode = in.readInt(); s.fogColor = in.readInt();
+        s.fogNear = Float.intBitsToFloat(in.readInt()); s.fogFar = Float.intBitsToFloat(in.readInt());
+        s.fogDensity = Float.intBitsToFloat(in.readInt());
+        s.perspective = in.readInt() != 0; s.units = in.readInt();
+        s.hasTexture = in.readInt() != 0; s.vertexColors = in.readInt() != 0;
+        s.defColor = in.readInt();
+        int tc = in.readInt();
+        s.tris = new Triangle[tc];
+        for (int i = 0; i < tc; i++) {
+            Triangle t = new Triangle();
+            t.v = new float[12]; t.invW = new float[3]; t.t = new float[4][6]; t.colors = new int[3];
+            for (int j = 0; j < 12; j++) t.v[j] = in.readFloat();
+            for (int j = 0; j < 3; j++) t.invW[j] = in.readFloat();
+            for (int u = 0; u < s.units; u++) for (int j = 0; j < 6; j++) t.t[u][j] = in.readFloat();
+            for (int j = 0; j < 3; j++) t.colors[j] = in.readInt();
+            t.hasVertexColors = s.vertexColors;
+            s.tris[i] = t;
+        }
+        for (int u = 0; u < s.units; u++) {
+            s.texMipKind[u] = in.readInt(); s.texFilterKind[u] = in.readInt();
+            s.texWrapKind[u] = in.readInt(); in.readInt(); // reserved (wrapT mirror)
+            s.texBlendKind[u] = in.readInt(); in.readInt(); // reserved (format)
+            s.texBlendColor[u] = in.readInt();
+            s.texMipCount[u] = in.readInt();
+            s.texW[u] = new int[s.texMipCount[u]]; s.texH[u] = new int[s.texMipCount[u]];
+            Texture2D tex = new Texture2D(); tex.mipmaps = new Image2D[s.texMipCount[u]];
+            for (int l = 0; l < s.texMipCount[u]; l++) {
+                s.texW[u][l] = in.readInt(); s.texH[u][l] = in.readInt();
+                Image2D im = new Image2D();
+                im.width = s.texW[u][l]; im.height = s.texH[u][l];
+                im.widthShift = 31 - Integer.numberOfLeadingZeros(im.width);
+                im.isPOT = (im.width & (im.width - 1)) == 0 && (im.height & (im.height - 1)) == 0;
+                im.image = new int[im.width * im.height];
+                for (int p = 0; p < im.image.length; p++) im.image[p] = in.readInt();
+                tex.mipmaps[l] = im;
+            }
+            tex.texImage = tex.mipmaps[0]; tex.blendColor = s.texBlendColor[u];
+            s.textures[u] = tex;
+        }
+        return s;
+    }
+}
+
+class Image2D {
+    static final int ALPHA = 96, LUMINANCE = 97, LUMINANCE_ALPHA = 98, RGB = 99, RGBA = 100;
+    int width, height, widthShift, fixtureLevel; boolean isPOT; int[] image;
+    static final int[] sampledLevels = new int[4];
+    int getWidth() { sampledLevels[fixtureLevel]++; return width; }
+    int getHeight() { return height; }
+}
+
+class Texture2D {
+    static final int FILTER_BASE_LEVEL = 208, FILTER_LINEAR = 209, FILTER_NEAREST = 210;
+    static final int FUNC_ADD = 224, FUNC_BLEND = 225, FUNC_DECAL = 226, FUNC_MODULATE = 227, FUNC_REPLACE = 228;
+    int blendColor; Image2D texImage; Image2D[] mipmaps;
+    Image2D getImage() { return texImage; }
+    int getBlendColor() { return blendColor; }
+    Image2D getImageForLOD(int level) { return mipmaps[level]; }
+}
+
+class CompositingMode {
+    static final int ALPHA = 64, ALPHA_ADD = 65, MODULATE = 66, MODULATE_X2 = 67, REPLACE = 68;
+    int blending; float alphaThreshold, depthOffsetUnits, depthOffsetFactor;
+    boolean depthTest, depthWrite, colorWrite;
+    CompositingMode(int b, boolean dt, boolean dw, boolean cw, float at, float du, float df) {
+        blending = b; depthTest = dt; depthWrite = dw; colorWrite = cw;
+        alphaThreshold = at; depthOffsetUnits = du; depthOffsetFactor = df;
+    }
+    boolean isDepthTestEnabled() { return depthTest; }
+    boolean isDepthWriteEnabled() { return depthWrite; }
+    boolean isColorWriteEnabled() { return colorWrite; }
+    float getAlphaThreshold() { return alphaThreshold; }
+    float getDepthOffsetUnits() { return depthOffsetUnits; }
+    float getDepthOffsetFactor() { return depthOffsetFactor; }
+    int getBlending() { return blending; }
+}
+
+class Fog {
+    static final int LINEAR = 81, EXPONENTIAL = 82;
+    int mode, color; float near, far, density;
+    Fog(int m, float n, float f, float d, int c) { mode = m; near = n; far = f; density = d; color = c; }
+    float getFarDistance() { return far; }
+    float getNearDistance() { return near; }
+    float getDensity() { return density; }
+    int getMode() { return mode; }
+    int getColor() { return color; }
+}
+
+class Appearance { Fog fog; CompositingMode compositingMode; }
+
+class VertexBuffer { int defaultColor; int getDefaultColor() { return defaultColor; } }
+
+class Triangle {
+    float[] v, invW; float[][] t = new float[4][]; int[] colors; boolean hasVertexColors;
+    float xA() { return v[0]; } float yA() { return v[1]; } float zA() { return v[2]; }
+    float wA() { return 1.0f; } float iwA() { return invW[0]; }
+    float xB() { return v[4]; } float yB() { return v[5]; } float zB() { return v[6]; }
+    float wB() { return 1.0f; } float iwB() { return invW[1]; }
+    float xC() { return v[8]; } float yC() { return v[9]; } float zC() { return v[10]; }
+    float wC() { return 1.0f; } float iwC() { return invW[2]; }
+    float sA(int i) { return t[i][0]; } float tA(int i) { return t[i][1]; }
+    float sB(int i) { return t[i][2]; } float tB(int i) { return t[i][3]; }
+    float sC(int i) { return t[i][4]; } float tC(int i) { return t[i][5]; }
+    int colorA() { return colors[0]; } int colorB() { return colors[1]; } int colorC() { return colors[2]; }
+    boolean hasVertexColors() { return hasVertexColors; }
+    static void transform(Triangle[] tris, int count, Transform tr, Transform[] tex, boolean hasTexture) {
+        for (int i = 0; i < count; i++) {
+            tr.transform(tris[i].v);
+            if (hasTexture) for (int u = 0; u < tex.length; u++) {
+                if (tex[u] != null) tex[u].transformTexCoords(tris[i].t[u]);
+            }
+        }
+    }
+}
+
+strictfp class Transform {
+    final float[] matrix = new float[16];
+    void setIdentity() {
+        for (int i = 0; i < 16; i++) matrix[i] = 0.0f;
+        matrix[0] = matrix[5] = matrix[10] = matrix[15] = 1.0f;
+    }
+    void postScale(float sx, float sy, float sz) {
+        matrix[0] *= sx; matrix[1] *= sy; matrix[2] *= sz;
+        matrix[4] *= sx; matrix[5] *= sy; matrix[6] *= sz;
+        matrix[8] *= sx; matrix[9] *= sy; matrix[10] *= sz;
+        matrix[12] *= sx; matrix[13] *= sy; matrix[14] *= sz;
+    }
+    void postTranslate(float tx, float ty, float tz) {
+        matrix[3] += matrix[0] * tx + matrix[1] * ty + matrix[2] * tz;
+        matrix[7] += matrix[4] * tx + matrix[5] * ty + matrix[6] * tz;
+        matrix[11] += matrix[8] * tx + matrix[9] * ty + matrix[10] * tz;
+        matrix[15] += matrix[12] * tx + matrix[13] * ty + matrix[14] * tz;
+    }
+    void transform(float[] vec) {
+        for (int o = 0; o < vec.length; o += 4) {
+            float x = vec[o], y = vec[o + 1], z = vec[o + 2], w = vec[o + 3];
+            vec[o] = matrix[0] * x + matrix[1] * y + matrix[2] * z + matrix[3] * w;
+            vec[o + 1] = matrix[4] * x + matrix[5] * y + matrix[6] * z + matrix[7] * w;
+            vec[o + 2] = matrix[8] * x + matrix[9] * y + matrix[10] * z + matrix[11] * w;
+            vec[o + 3] = matrix[12] * x + matrix[13] * y + matrix[14] * z + matrix[15] * w;
+        }
+    }
+    void transformTexCoords(float[] vec) {
+        for (int o = 0; o + 1 < vec.length; o += 2) {
+            float s = vec[o], t = vec[o + 1];
+            vec[o] = matrix[0] * s + matrix[1] * t + matrix[3];
+            vec[o + 1] = matrix[4] * s + matrix[5] * t + matrix[7];
+        }
+    }
+}
+
+strictfp class M3GMath { /* EXTRACTED_MATH */ }

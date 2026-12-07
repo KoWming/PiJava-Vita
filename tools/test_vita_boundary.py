@@ -34,17 +34,16 @@ def main():
     work = excerpt(vm, "template<class Schedule,class Sleep>\n", "static void p1_host_post_present(")
     post = excerpt(vm, "static void p1_host_post_present(", "static void release_game_keys()")
     config = excerpt(vm, "static void p1_configure(){", "static void configure_runtime_diagnostics() {")
-    vita_config = excerpt(config, "#if defined(J2ME_HOST_VITA)\n", "#else\n  #ifdef J2ME_HOST_SWITCH\n")
+    vita_config = excerpt(config, '#if defined(J2ME_HOST_VITA)\n    const std::string path=j2me_paths::join("profile.enable");\n', "#else\n  #ifdef J2ME_HOST_SWITCH\n")
     assert 'p1::detail::builtin("P1-M11", VMS_DIAG(g_p1_profile));' in vita_config
     assert "VMS_RS(g_host_boundary242_enabled)=p.host_boundary;" in config
     assert "VMS_EXEC(g_completed_paint241).enabled=p.completed_handoff;" in config
     # Check actual host epilogue order, not merely existence of a helper call.
-    epilogue = excerpt(host, "        sched_present_turn(in_game, false, false, 3, present_frame);", "    VMS_PLAT(g_audio_sink).shutdown();")
+    assert "sched_present_turn(true,false,false,3,present_frame)" in host
+    epilogue = excerpt(host, "        host_lifecycle_poll242();\n", "    if(s.in_game)stop_game();")
     epilogue = re.sub(r"//[^\n]*", "", epilogue)
-    assert epilogue.split() == [
-        "sched_present_turn(in_game,", "false,", "false,", "3,", "present_frame);",
-        "host_lifecycle_poll242();", "}",
-    ], "Vita post-present epilogue must remain lifecycle-only"
+    assert epilogue.split() == ["host_lifecycle_poll242();", "}"], \
+        "Vita post-present epilogue must remain lifecycle-only"
 
     prefix = r'''
 #include <algorithm>
@@ -121,7 +120,50 @@ static void complete_existing(int64_t us){
     g_completed_paint241.begin(true);delivery.completed();g_fb_dirty=true;
     g_completed_paint241.painted(us);g_completed_paint241.end(1,false,false);
 }
+static void test_upload_accounting(){
+    using Status=VitaFrameDelivery::UploadStatus;
+    static_assert(VitaFrameDelivery::upload_status(false,false)==Status::Skipped);
+    static_assert(VitaFrameDelivery::upload_status(false,true)==Status::Skipped);
+    static_assert(VitaFrameDelivery::upload_status(true,false)==Status::Failed);
+    static_assert(VitaFrameDelivery::upload_status(true,true)==Status::Succeeded);
+    VitaFrameDelivery frames;frames.completed();
+    const auto initial=frames.take();
+    assert(initial.completed==1 && initial.pending_id==1 && initial.pending_in==0);
+
+    // A failed upload is attempted, but cannot consume/submit the pending draw.
+    frames.submitted(true,Status::Failed);
+    const auto failed=frames.take();
+    assert(failed.upload_attempts==1 && failed.upload_failures==1 && failed.upload_skips==0);
+    assert(failed.submitted==0 && failed.untracked_submits==0 && failed.pending_id==1);
+    assert(failed.last_submitted_id==0 && failed.pending_in==1);
+
+    frames.submitted(true,Status::Skipped);
+    const auto skipped=frames.take();
+    assert(skipped.upload_attempts==0 && skipped.upload_failures==0 && skipped.upload_skips==1);
+    assert(skipped.submitted==0 && skipped.untracked_submits==1 && skipped.pending_id==1);
+    // Even a successful heartbeat upload must not claim a pending dirty draw.
+    frames.submitted(false,Status::Succeeded);
+    assert(frames.pending_id==1 && frames.last_submitted_id==0);
+    frames.submitted(true,Status::Succeeded);
+    frames.submitted(false,Status::Skipped);
+    const auto submitted=frames.take();
+    assert(submitted.upload_attempts==2 && submitted.upload_failures==0 && submitted.upload_skips==1);
+    assert(submitted.submitted==1 && submitted.untracked_submits==2);
+    assert(submitted.pending_id==0 && submitted.last_submitted_id==1 && submitted.pending_in==1);
+
+    // Runtime-stat take() calls must not erase the separate periodic-upload window.
+    const auto uploads=frames.take_uploads();
+    assert(uploads.attempted==3 && uploads.skipped==2 && uploads.failed==1);
+    const auto empty=frames.take_uploads();
+    assert(empty.attempted==0 && empty.skipped==0 && empty.failed==0);
+    const uint64_t epoch=frames.epoch;
+    frames.submitted(false,Status::Failed);frames.reset();
+    assert(frames.epoch==epoch+1 && frames.pending_id==0 && frames.last_submitted_id==0);
+    const auto reset_uploads=frames.take_uploads();
+    assert(reset_uploads.attempted==0 && reset_uploads.skipped==0 && reset_uploads.failed==0);
+}
 int main(){
+    test_upload_accounting();
     reset("P1-M11");assert(host_boundary242_active());
     delivery.completed();g_fb_dirty=true;g_repaint=true;g_serial_calls.push_back(1);
     assert(p1_pending_work());
@@ -130,21 +172,21 @@ int main(){
     assert(delivery.pending_id==1 && delivery.window.superseded==0);
 
     reset("P1-M11");complete_existing(200000);
-    delivery.submitted(true);p1_host_post_present(true,false);
+    delivery.submitted(true,VitaFrameDelivery::UploadStatus::Succeeded);p1_host_post_present(true,false);
     assert(!host_speculation_allowed242() && advance_calls==0 && !g_fb_dirty);
     assert(present_calls==1);
 
     reset("P1-M11");complete_existing(2000);
-    delivery.submitted(true);p1_host_post_present(true,false);
+    delivery.submitted(true,VitaFrameDelivery::UploadStatus::Succeeded);p1_host_post_present(true,false);
     assert(advance_calls==1 && g_fb_dirty && delivery.pending_id==2);
     g_serial_calls.push_back(1);g_repaint=true;
     assert(work_turn()==p1::Work::Ready && advance_calls==1);
     assert(delivery.pending_id==2 && delivery.window.superseded==0);
-    delivery.submitted(true);
+    delivery.submitted(true,VitaFrameDelivery::UploadStatus::Succeeded);
     assert(delivery.last_submitted_id==2);
 
     reset("P1-M01");complete_existing(2000);
-    delivery.submitted(true);p1_host_post_present(true,false);
+    delivery.submitted(true,VitaFrameDelivery::UploadStatus::Succeeded);p1_host_post_present(true,false);
     assert(advance_calls==1 && delivery.pending_id==2);
     g_serial_calls.push_back(1);g_repaint=true;
     assert(work_turn()==p1::Work::Advance && advance_calls==2);
@@ -167,7 +209,8 @@ int main(){
     assert(!host_frame_ready242());
     assert(work_turn()==p1::Work::Advance);
     std::cout << "PASS: production Vita boundary dispatch, M11 preservation, "
-                 "slow-paint handoff, M01 overwrite control, lifecycle epilogue\n";
+                 "slow-paint handoff, M01 overwrite control, lifecycle epilogue, "
+                 "three-state uploads and independent upload windows\n";
 }
 '''
     with tempfile.TemporaryDirectory(prefix="pijava-vita-boundary-") as tmp:

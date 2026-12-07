@@ -75,4 +75,8 @@
 #ifndef J2ME_OPT_COMPACT_VALUE
 #define J2ME_OPT_COMPACT_VALUE 1
 #endif
+// P1-A bounded loading operations; disable independently for ordinary Java.
+#ifndef J2ME_OPT_LOADING_INTRINSICS
+#define J2ME_OPT_LOADING_INTRINSICS 1
+#endif
 #include "vm_migrate.h"

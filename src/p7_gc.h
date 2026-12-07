@@ -6,8 +6,10 @@
 #pragma once
 #include "p7_worker.h"
 #include <atomic>
+#ifndef J2ME_HOST_VITA
 #include <condition_variable>
 #include <mutex>
+#endif
 #include <string>
 #include <vector>
 namespace p7gc {
@@ -36,20 +38,56 @@ struct Adaptive {
 inline Adaptive g_adapt;
 inline uint64_t g_trace_ns[2] = {0, 0}, g_trace_n[2] = {0, 0};
 
+#ifdef J2ME_HOST_VITA
+inline SceUID g_vita_gc_mu = -1;
+inline SceUID g_vita_gc_sema = -1;
+#endif
+
 struct Shared {
+#ifdef J2ME_HOST_VITA
+    int waiters = 0;
+#else
     std::mutex m; std::condition_variable cv;
+#endif
     std::vector<int> pool; std::atomic<int> idle{0}; bool done = false; int n = p7::Pool::Workers;
     std::atomic<uint64_t> scanned{0};
 };
 inline bool try_mark(char* mark, int ref) { return __atomic_exchange_n(&mark[ref], char(1), __ATOMIC_RELAXED) == 0; }
 
-// children(ref, push): pushes every child reference (bounds-checked by push). Runs on a worker.
+// children(ref, push): pushes every child reference (bounds-checked by push). Runs on workers + main thread.
 template <class Children> inline void trace_worker(Shared& s, char* mark, size_t slots, Children children) {
     P7_SCOPE(Gc);
     std::vector<int> local; local.reserve(1024); uint64_t scanned = 0;
     auto push = [&](int c) { if (c > 0 && size_t(c) < slots && try_mark(mark, c)) local.push_back(c); };
     for (;;) {
         if (local.empty()) {
+#ifdef J2ME_HOST_VITA
+            (void)sceKernelLockMutex(g_vita_gc_mu, 1, nullptr);
+            s.idle.fetch_add(1);
+            while (s.pool.empty() && !s.done) {
+                if (s.idle.load() == s.n) {
+                    s.done = true;
+                    if (s.waiters > 0) (void)sceKernelSignalSema(g_vita_gc_sema, s.waiters);
+                    break;
+                }
+                ++s.waiters;
+                (void)sceKernelUnlockMutex(g_vita_gc_mu, 1);
+                SceUInt timeout = 20000;
+                (void)sceKernelWaitSema(g_vita_gc_sema, 1, &timeout);
+                (void)sceKernelLockMutex(g_vita_gc_mu, 1, nullptr);
+                --s.waiters;
+            }
+            if (s.pool.empty()) {
+                (void)sceKernelUnlockMutex(g_vita_gc_mu, 1);
+                s.scanned += scanned;
+                return;
+            }
+            s.idle.fetch_sub(1);
+            const size_t take = std::min<size_t>(s.pool.size(), std::max<size_t>(64, s.pool.size() / size_t(s.n)));
+            local.insert(local.end(), s.pool.end() - take, s.pool.end()); s.pool.resize(s.pool.size() - take);
+            if (!s.pool.empty() && s.waiters > 0) (void)sceKernelSignalSema(g_vita_gc_sema, 1);
+            (void)sceKernelUnlockMutex(g_vita_gc_mu, 1);
+#else
             std::unique_lock<std::mutex> lk(s.m);
             s.idle.fetch_add(1);
             while (s.pool.empty() && !s.done) {
@@ -61,20 +99,35 @@ template <class Children> inline void trace_worker(Shared& s, char* mark, size_t
             const size_t take = std::min<size_t>(s.pool.size(), std::max<size_t>(64, s.pool.size() / size_t(s.n)));
             local.insert(local.end(), s.pool.end() - take, s.pool.end()); s.pool.resize(s.pool.size() - take);
             if (!s.pool.empty()) s.cv.notify_one();
+#endif
         }
         const int r = local.back(); local.pop_back();
         scanned += children(r, push);
         if (local.size() > 256 && s.idle.load(std::memory_order_relaxed) > 0) { // someone starves: donate half
+#ifdef J2ME_HOST_VITA
+            (void)sceKernelLockMutex(g_vita_gc_mu, 1, nullptr);
+            const size_t half = local.size() / 2;
+            s.pool.insert(s.pool.end(), local.end() - half, local.end()); local.resize(local.size() - half);
+            ++g_donations;
+            if (s.waiters > 0) (void)sceKernelSignalSema(g_vita_gc_sema, 1);
+            (void)sceKernelUnlockMutex(g_vita_gc_mu, 1);
+#else
             std::lock_guard<std::mutex> lk(s.m);
             const size_t half = local.size() / 2;
             s.pool.insert(s.pool.end(), local.end() - half, local.end()); local.resize(local.size() - half);
             ++g_donations; s.cv.notify_one();
+#endif
         }
     }
 }
 inline std::string configure(bool requested, bool verify) {
     if (!requested) return "P7GC schema=1 requested=0 enabled=0 reason=disabled";
     if (!p7::pool().enabled()) return "P7GC schema=1 requested=1 enabled=0 reason=worker_off";
+#ifdef J2ME_HOST_VITA
+    if (g_vita_gc_mu < 0) g_vita_gc_mu = sceKernelCreateMutex("PiJavaGcMu", 0, 0, nullptr);
+    if (g_vita_gc_mu >= 0 && g_vita_gc_sema < 0) g_vita_gc_sema = sceKernelCreateSema("PiJavaGcWake", 0, 0, 64, nullptr);
+    if (g_vita_gc_mu < 0 || g_vita_gc_sema < 0) return "P7GC schema=1 requested=1 enabled=0 reason=vita_sync_failed";
+#endif
     g_enabled = true; g_verify = verify;
     return std::string("P7GC schema=1 requested=1 enabled=1 workers=") + std::to_string(p7::Pool::Workers) +
            " mode=parallel_mark_serial_sweep rule=adaptive_wall probe_every=" + std::to_string(ProbeEvery) + " verify=" + (verify ? "1" : "0") + " min_slots=" + std::to_string(MinSlots);

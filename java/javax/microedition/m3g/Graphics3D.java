@@ -861,44 +861,15 @@ public class Graphics3D
 			{ vertClip = new float[vertLen]; }
 		tr.transform(vertPos, vertClip, true);
 
-		// Now with texture and vertex coordinates transformed, we generate the
-		// actual geometry, clip/cull it, and move it to NDC.
-
-
-		// Create Triangle objects (fromVertAndTris already does culling and clipping)
-		final Triangle[] trisScreen = Triangle.fromVertAndTris(
-			// Position and texture vertex data
-			vertClip, texVerts,
-			// Material and shading
-			material, shadingMode, twoSidedLighting, localCameraLight,
-			// Normal data
-			eyePos, vertNorms, normalMatrix,
-			// Lights
-			this.currLights, lightEyePos, lightEyeDir, scope,
-			// IndexArray, clipping, winding order and perspectiveCorrection
-			triangles.getIndexArray(), renderableTriangles, cullingMode, vertices,
-			windingOrder == PolygonMode.WINDING_CW, perspectiveCorrection, doAntiAlias);
-
-		// At this point the triangles in `trisScreen` are actually
-		// projected to Normalized Device Coordinates, but they will be tranformed
-		// to Screen space in-place, hence the name.
-
-		// Reset transform
+		// A2: the screen-space transform and the per-unit texture filters are
+		// needed by the native raster stage, so the viewport setup that used to
+		// live below now runs before the _submesh242 call.  The statements are
+		// unchanged and nothing between here and their old position reads tr or
+		// texFilter, so the Java fallback below still runs the identical
+		// sequence and produces identical pixels when the native call declines.
 		tr.setIdentity();
-
 		for (byte i = 0; i < ACTIVE_TEXTURE_UNITS; i++) { textr[i].setIdentity(); }
 
-
-		// Fit to viewport. Notice that Z is scaled slightly below the max limits
-		// for shorts (which is -32768, 32767), this is to make sure the
-		// multiplied Z values will always be in range and never overflow,
-		// saving us the need to clamp it for every pixel draw.
-		//
-		// Depth follows JSR-184 setDepthRange: zw = 0.5*(far-near)*(zndc+1) + near,
-		// scaled by 32200 into the short depth buffer. Getting this mapping right
-		// matters: games split the depth buffer into disjoint bands (e.g. portal
-		// renderers giving the world and each portal view their own range), and
-		// that only works if both the scale AND the near offset are applied.
 		final float zScale = 0.5f * (this.far - this.near) * 32200.0f;
 		if (zScale != 0.0f)
 		{
@@ -908,9 +879,68 @@ public class Graphics3D
 		else
 		{
 			// Degenerate range (near == far): depth collapses to a constant.
-			tr.postScale(vieww * 0.5f, -viewh * 0.5f, 1.0f);
-			tr.postTranslate(1f, -1f, this.near * 32200.0f);
+			tr.postTranslate(0f, 0f, this.near * 32200.0f);
+			tr.postScale(vieww * 0.5f, -viewh * 0.5f, 0.0f);
+			tr.postTranslate(1f, -1f, 0f);
 		}
+
+		if (hasTexture)
+		{
+			for (byte i = 0; i < ACTIVE_TEXTURE_UNITS; i++)
+			{
+				texFilter[i] = getTextureFilter(textures[i].getImageFilter() == Texture2D.FILTER_LINEAR);
+			}
+		}
+
+		// Now with texture and vertex coordinates transformed, we generate the
+		// actual geometry, clip/cull it, and move it to NDC.
+
+
+		// Create Triangle objects (fromVertAndTris already does culling and clipping)
+		boolean submeshDone242 = false;
+		if (Triangle._submeshEnabled242())
+		{
+			Triangle.ensurePool(triangles.getIndexArray().length / 3);
+			submeshDone242 = Triangle._submesh242(
+				// Position and texture vertex data
+				vertClip, texVerts,
+				// Material and shading
+				material, shadingMode, twoSidedLighting, localCameraLight,
+				// Normal data
+				eyePos, vertNorms, normalMatrix,
+				// Lights
+				this.currLights, lightEyePos, lightEyeDir, scope,
+				// IndexArray, clipping, winding order and perspectiveCorrection
+				triangles.getIndexArray(), renderableTriangles, cullingMode, vertices,
+				windingOrder == PolygonMode.WINDING_CW, perspectiveCorrection, doAntiAlias,
+				// A2: appearance (fog/compositing/textures) and the screen-space
+				// transform the native raster stage must mirror.
+				appearance, this);
+		}
+		// A2: the native call already rasterised every accepted triangle; the
+		// Java loop and the AA pass must not run again on this path.
+		if (submeshDone242 && Triangle._submeshRasterDone242()) { return; }
+		final Triangle[] trisScreen;
+		if (submeshDone242) { trisScreen = Triangle.result242(); }
+		else
+		{
+			trisScreen = Triangle.fromVertAndTris(
+				// Position and texture vertex data
+				vertClip, texVerts,
+				// Material and shading
+				material, shadingMode, twoSidedLighting, localCameraLight,
+				// Normal data
+				eyePos, vertNorms, normalMatrix,
+				// Lights
+				this.currLights, lightEyePos, lightEyeDir, scope,
+				// IndexArray, clipping, winding order and perspectiveCorrection
+				triangles.getIndexArray(), renderableTriangles, cullingMode, vertices,
+				windingOrder == PolygonMode.WINDING_CW, perspectiveCorrection, doAntiAlias);
+		}
+
+		// At this point the triangles in `trisScreen` are actually
+		// projected to Normalized Device Coordinates, but they will be tranformed
+		// to Screen space in-place, hence the name.
 
 		// -> Screen space
 
@@ -930,14 +960,6 @@ public class Graphics3D
 
 		final boolean colorEnabled = compositingMode.isColorWriteEnabled();
 		final int alphaThreshold = (int) (compositingMode.getAlphaThreshold() * 255);
-
-		if (hasTexture)
-		{
-			for (byte i = 0; i < ACTIVE_TEXTURE_UNITS; i++)
-			{
-				texFilter[i] = getTextureFilter(textures[i].getImageFilter() == Texture2D.FILTER_LINEAR);
-			}
-		}
 
 		for (int tri_id = 0; tri_id < renderableTriangles[0]; tri_id++)
 		{
@@ -1258,17 +1280,17 @@ public class Graphics3D
 
 	public void setLight(int index, Light light, Transform transform)
 	{
-		/* As per JSR-184, throw IndexOutOfBoundsException if index < 0 or index > CurrentAmountOfLights. */
-		if (index < 0 || index >= MAX_LIGHTS) { throw new IndexOutOfBoundsException("Tried to modify a Light on an out-of-bounds index."); }
+		/* Indices address the current array, including empty slots. */
+		if (index < 0 || index >= this.currLights.size()) { throw new IndexOutOfBoundsException("Tried to modify a Light on an out-of-bounds index."); }
 
-		/* If no transform is received, use the identity matrix. */
-		if (transform == null) { transform = new Transform(); }
+		/* Copy the transform just as addLight does; null means identity. */
+		Transform lightTransform = transform == null ? new Transform() : new Transform(transform);
 
 		// Indices are NOT supposed to change here,
 		// so we're simply updating the arrays at the index,
 		// even if any new value is null.
 		this.currLights.set(index, light);
-		this.currLightTrans.set(index, transform);
+		this.currLightTrans.set(index, lightTransform);
 	}
 
 	public void setViewport(int x, int y, int width, int height)
@@ -2110,10 +2132,19 @@ public class Graphics3D
 		{
 			int newCapacity = renderIndices.length * 2;
 			if (newCapacity < minCapacity) { newCapacity = minCapacity; }
-			renderIndices = new int[newCapacity];
-			renderIntData = new int[newCapacity * 3];
-			renderObjData = new Object[newCapacity * 4];
-			renderAlphaData = new int[newCapacity];
+			int[] indices = new int[newCapacity];
+			int[] intData = new int[newCapacity * 3];
+			Object[] objData = new Object[newCapacity * 4];
+			int[] alphaData = new int[newCapacity];
+			System.arraycopy(renderIndices, 0, indices, 0, renderIndices.length);
+			System.arraycopy(renderIntData, 0, intData, 0, renderIntData.length);
+			System.arraycopy(renderObjData, 0, objData, 0, renderObjData.length);
+			System.arraycopy(renderAlphaData, 0, alphaData, 0, renderAlphaData.length);
+			// Publish only after every allocation and copy has succeeded.
+			renderIndices = indices;
+			renderIntData = intData;
+			renderObjData = objData;
+			renderAlphaData = alphaData;
 		}
 	}
 

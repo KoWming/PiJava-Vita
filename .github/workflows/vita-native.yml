@@ -1,0 +1,109 @@
+name: Vita native host regressions
+
+on:
+  push:
+    paths:
+      - 'VERSION'
+      - 'src/**'
+      - 'java/**'
+      - 'romfs/classes/**'
+      - 'romfs/skins/**'
+      - 'romfs/font/**'
+      - 'tools/fixtures/**'
+      - 'tools/testsupport/**'
+      - 'tools/test_vita_*.py'
+      - 'tools/test_m3g_*.py'
+      - 'tools/test_batch5_perf.py'
+      - 'tools/test_gc_aux_and_file_stability.py'
+      - 'tools/build.py'
+      - 'tools/vita_pack.py'
+      - 'tools/vita_verify.py'
+      - 'tools/check_doc_links.py'
+      - '.github/workflows/vita-native.yml'
+  pull_request:
+    paths:
+      - 'VERSION'
+      - 'src/**'
+      - 'java/**'
+      - 'romfs/classes/**'
+      - 'romfs/skins/**'
+      - 'romfs/font/**'
+      - 'tools/fixtures/**'
+      - 'tools/testsupport/**'
+      - 'tools/test_vita_*.py'
+      - 'tools/test_m3g_*.py'
+      - 'tools/test_batch5_perf.py'
+      - 'tools/test_gc_aux_and_file_stability.py'
+      - 'tools/build.py'
+      - 'tools/vita_pack.py'
+      - 'tools/vita_verify.py'
+      - 'tools/check_doc_links.py'
+      - '.github/workflows/vita-native.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ui-and-contracts:
+    name: UI, Lifecycle, Logger & Audio Regressions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify zero bundled game resources in repository
+        run: |
+          found="$(find . -not -path './.git*' \( -iname '*.jar' -o -iname '*.jad' \) -print)"
+          if [ -n "$found" ]; then
+            echo "::error::Game JAR/JAD files must not be committed to the repository:"
+            echo "$found"
+            exit 1
+          fi
+
+      - name: Desktop VM build and documentation link check
+        run: |
+          python3 -B tools/build.py --frozen-java
+          rm -rf build/desktop build/j2mevm
+          python3 -B tools/check_doc_links.py
+
+      - name: Original UI pixels, 9-row Game Library, scaling and More Settings
+        run: |
+          python3 -B tools/test_vita_original_ui.py
+          python3 -B tools/test_vita_library_ui.py
+          python3 -B tools/test_vita_favorites_search.py
+
+      - name: Menu, keymap, chapter-save, compatibility and lifecycle contracts
+        run: |
+          python3 -B tools/test_vita_original_flow.py --negative-controls
+          python3 -B tools/test_vita_compat_policy.py --negative-controls
+          python3 -B tools/test_vita_lifecycle.py
+          python3 -B tools/test_vita_jar_budget.py
+          python3 -B tools/test_vita_boundary.py
+          python3 -B tools/test_vita_frontend.py
+
+      - name: Native Vita bounded logger and audio worker tests
+        run: |
+          python3 -B tools/test_vita_log.py
+          python3 -B src/vita/vita_audio_test.py
+          python3 -B tools/test_vita_audio_idle.py
+
+  m3g-and-micro3d:
+    name: M3G & Micro3D v3 Conformance (O2 + ASan/UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run M3G and Micro3D v3 4-build differential suite
+        run: python3 -B tools/test_m3g_and_micro3d_compat.py
+
+  vm-gc-and-batch5:
+    name: Batch 5 M3G, Parallel GC & Async RMS (O2 + ASan/UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Batch 5 61-check suite and GC/file stability regressions
+        run: |
+          python3 -B tools/test_batch5_perf.py
+          python3 -B tools/test_gc_aux_and_file_stability.py

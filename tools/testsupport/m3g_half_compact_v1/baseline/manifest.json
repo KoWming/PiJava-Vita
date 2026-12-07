@@ -1,0 +1,16 @@
+{
+  "files": {
+    "old_p1b_report.inc": {
+      "bytes": 3450,
+      "original": "src/m3g_p1b_report.inc",
+      "sha256": "06b9cdf6f63fa4ec395edb033acde8c43a9479f8f26f6ef487f2ba05ab38960f"
+    },
+    "old_row240.h": {
+      "bytes": 24921,
+      "original": "src/m3g_row240.h",
+      "sha256": "391cf15823a1da71e472df38b674135a2c2510f5f0269bc77eab341832ddf2c7"
+    }
+  },
+  "schema": 1,
+  "scope": "versioned exact read-only historical baseline support, not a production header"
+}

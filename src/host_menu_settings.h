@@ -46,7 +46,10 @@ inline bool read_settings_file(const std::string& path, Settings& out, bool& mis
     if (failed || close_failed || size > 1024) return false;
     const std::string record(buffer, size);
     const bool legacy = record.compare(0, 12, "J2ME_MENU 1\n") == 0;
-    const std::string prefix = legacy ? "J2ME_MENU 1\nbezel=" : "J2ME_MENU 2\nbezel=";
+    const bool v3 = record.compare(0, 12, "J2ME_MENU 3\n") == 0;
+    std::string prefix = "J2ME_MENU 2\nbezel=";
+    if (legacy) prefix = "J2ME_MENU 1\nbezel=";
+    else if (v3) prefix = "J2ME_MENU 3\nbezel=";
     const int record_count = legacy ? 7 : bezel_count;
     if (record.compare(0, prefix.size(), prefix) != 0) return false;
     const std::size_t bezel_end = record.find('\n', prefix.size());
@@ -65,16 +68,37 @@ inline bool read_settings_file(const std::string& path, Settings& out, bool& mis
     if (fps != "show_fps=0\n" && fps != "show_fps=1\n") return false;
     const std::string extra=suffix.substr(11);
     display_filter::Filter filter=display_filter::Filter::Original;
+    int order=0;
+    int scale=0;
     if(!extra.empty()){
-        if(legacy||extra.compare(0,7,"filter=")!=0)return false;
-        // A damaged optional filter never discards already validated old
-        // bezel/FPS preferences. Incomplete/unknown values select original.
-        bool valid=extra.size()>8&&extra.back()=='\n';int value=0;
-        for(size_t i=7;valid&&i+1<extra.size();++i){
-            if(extra[i]<'0'||extra[i]>'9'){valid=false;break;}
-            value=value*10+(extra[i]-'0');if(value>=display_filter::count)valid=false;
+        if(legacy)return false;
+        size_t pos=0;int keys=0;
+        while(pos<extra.size()){
+            if(++keys>4)return false;
+            const size_t end=extra.find('\n',pos);
+            if(end==std::string::npos)return false;
+            const std::string line=extra.substr(pos,end-pos);
+            pos=end+1;
+            if(line.empty())continue;
+            const size_t eq=line.find('=');
+            if(eq==std::string::npos||eq==0||eq+1>=line.size())return false;
+            const std::string key=line.substr(0,eq);
+            int number=0;
+            for(size_t i=eq+1;i<line.size();++i){
+                if(line[i]<'0'||line[i]>'9')return false;
+                if(number>99)return false;
+                number=number*10+(line[i]-'0');
+            }
+            if(key=="filter"){
+                if(number<display_filter::count)filter=static_cast<display_filter::Filter>(number);
+            } else if(key=="order"&&v3){
+                if(number<order_count)order=number;
+            } else if(key=="scale"&&v3){
+                if(number<scale_count)scale=number;
+            } else if(!v3){
+                return false;
+            }
         }
-        if(valid)filter=static_cast<display_filter::Filter>(value);
     }
     Settings loaded = out;
     // Retired v1 skins have no identity in the new catalog. Preserve FPS
@@ -82,6 +106,8 @@ inline bool read_settings_file(const std::string& path, Settings& out, bool& mis
     loaded.bezel = legacy ? 0 : bezel;
     loaded.show_fps = fps == "show_fps=1\n";
     loaded.filter = filter;
+    loaded.order = order;
+    loaded.scale = scale;
     out = loaded;
     return true;
 }
@@ -155,10 +181,15 @@ inline bool save_record(const std::string& path, const std::string& record) {
 
 inline bool save_settings(const std::string& path, const Settings& settings) {
     if (settings.bezel < 0 || settings.bezel >= bezel_count || !display_filter::valid(settings.filter)) return false;
-    std::string record = "J2ME_MENU 2\nbezel=" +
+    const int order = (settings.order >= 0 && settings.order < order_count) ? settings.order : 0;
+    const int scale = (settings.scale >= 0 && settings.scale < scale_count) ? settings.scale : 0;
+    const bool use_v3 = (order != 0 || scale != 0);
+    std::string record = (use_v3 ? "J2ME_MENU 3\nbezel=" : "J2ME_MENU 2\nbezel=") +
         std::to_string(settings.bezel) + "\nshow_fps=" +
         (settings.show_fps ? "1\n" : "0\n");
     if(settings.filter!=display_filter::Filter::Original)record+="filter="+std::to_string(int(settings.filter))+"\n";
+    if(order)record+="order="+std::to_string(order)+"\n";
+    if(scale)record+="scale="+std::to_string(scale)+"\n";
     return save_record(path, record);
 }
 

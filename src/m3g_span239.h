@@ -40,6 +40,7 @@ struct Input {
 };
 struct Level {
     ArrayStorage* pixels=nullptr;
+    const int32_t* raw_pixels=nullptr;
     int w=0, h=0, shift=0;
 };
 struct TextureUnit {
@@ -48,12 +49,48 @@ struct TextureUnit {
     int mip=0, level_count=0;
     float s=0,t=0,ds=0,dt=0,sx=0,tx=0,sy=0,ty=0;
 };
+struct PrepMarks { uint64_t meta_us=0, units_us=0, calls=0; };
 struct TextureBatch {
     TextureUnit units[MaxUnits];
     ArrayStorage *cur_s=nullptr,*cur_t=nullptr;
     int count=0;
     float wx=0,wy=0;
 };
+// Per-texture resolution cache. Texture2D and Image2D are immutable after
+// construction, so a resolved level stays valid while its live Image2D still owns
+// the same pixel array. Every lookup therefore re-validates, cheaply:
+//   * the four per-unit enum references and blendColour / repeat flags,
+//   * texImage and mipmaps references plus the mipmap level references,
+//   * every cached level's pixel array against the live Image2D pixel array,
+//   * the destination alias (a texture which aliases the target still declines).
+// A recycled heap slot changes the owning pixel array, so a stale entry can never
+// hand back a pixel pointer that the heap already reused. Any mismatch falls back
+// to the original resolution path and refreshes the entry.
+struct UnitCacheEntry {
+    int tex=0, tex_image=0, mip=0, level_count=0;
+    int refs[4]={0,0,0,0};
+    int level_refs[MaxLevels]={};
+    uint32_t blend_color=0;
+    bool repeat_s=false, repeat_t=false;
+    m3g_texture238::Unit sampler;
+    Level base, levels[MaxLevels];
+};
+struct UnitCacheStats { uint64_t hits=0, misses=0, stores=0; };
+inline UnitCacheEntry unit_cache[16];
+inline UnitCacheStats unit_cache_stats;
+inline bool unit_cache_reference=false;
+inline void clear_unit_cache() noexcept {
+    for (auto& entry : unit_cache) entry = UnitCacheEntry{};
+}
+static UnitCacheEntry& unit_cache_slot(int ref) {
+    const uint32_t h=uint32_t(ref)*2654435761u;
+    return unit_cache[size_t((h>>24)&15u)];
+}
+static bool live_level_matches(int image_ref, const Level& cached) {
+    if(cached.w<1||cached.h<1) return false;
+    ArrayStorage* live=m3g_array(m3g_ref(image_ref,"image","[I"),"[I",size_t(cached.w)*size_t(cached.h));
+    return live&&live==cached.pixels&&cached.raw_pixels==static_cast<const ArrayStorage*>(live)->int_data();
+}
 static bool level(int ref, ArrayStorage* target, Level& out, int& reason) {
     if(!exact_class(ref,"javax/microedition/m3g/Image2D")) {reason=Callback;return false;}
     int pot;
@@ -65,10 +102,14 @@ static bool level(int ref, ArrayStorage* target, Level& out, int& reason) {
     out.pixels=m3g_array(m3g_ref(ref,"image","[I"),"[I",size_t(out.w)*out.h);
     if(!out.pixels)return false;
     if(out.pixels==target){reason=Alias;return false;}
+    out.raw_pixels=static_cast<const ArrayStorage*>(out.pixels)->int_data();
     return true;
 }
-static bool prepare_texture(int cid,int count,ArrayStorage* target,TextureBatch& b,int& reason) {
+static bool prepare_texture(int cid,int count,ArrayStorage* target,TextureBatch& b,int& reason,
+                            PrepMarks* marks=nullptr,int64_t(*now_us)()=nullptr) {
     if(count<1||count>MaxUnits)return false;
+    uint64_t mark0=0;
+    if(marks&&now_us){mark0=uint64_t(now_us());++marks->calls;}
     b.count=count;
     const char* fn[]={"curS","curT","stepS","stepT","sStepX","tStepX","sStepY","tStepY"};
     ArrayStorage* floats[8];int refs[8];
@@ -85,46 +126,93 @@ static bool prepare_texture(int cid,int count,ArrayStorage* target,TextureBatch&
     const char* rd[]={"[Ljavax/microedition/m3g/Texture2D;","[Ljavax/microedition/m3g/Graphics3DPipelines$TextureWrapper;","[Ljavax/microedition/m3g/Graphics3D$TextureFilter;","[Ljavax/microedition/m3g/Graphics3DPipelines$MipmapMode;","[Ljavax/microedition/m3g/Graphics3DPipelines$TextureBlender;","[Z","[Z"};
     ArrayStorage* arrays[7];
     for(int j=0;j<7;++j){auto* v=stat(cid,12+j,rn[j],rd[j]);arrays[j]=v?m3g_array(v->ref,rd[j],count):nullptr;if(!arrays[j])return false;}
+    if(marks&&now_us){const uint64_t t=uint64_t(now_us());marks->meta_us=t>=mark0?t-mark0:0;}
     const char* wraps[]={"POT_REPEAT","CLAMP","NPOT_REPEAT"};
     const char* filters[]={"NEAREST","BILINEAR"};const char* mips[]={"NEAREST","LINEAR"};
     const char* blends[]={"PASSTHROUGH","REPLACE_ALPHA","ADD_RGB","ADD_RGBA","ALPHA_MUL","BLEND_RGBA","BLEND_RGB","DECAL_RGBA","MODULATE_RGBA","MODULATE_RGB"};
     for(int i=0;i<count;++i){
         auto& u=b.units[i];const int tr=arrays[0]->get(i).ref;
         if(!exact_class(tr,"javax/microedition/m3g/Texture2D")){reason=Callback;return false;}
-        auto& s=u.sampler;
-        s.wrapper=kind(arrays[1]->get(i).ref,"javax/microedition/m3g/Graphics3DPipelines$TextureWrappers","Ljavax/microedition/m3g/Graphics3DPipelines$TextureWrapper;",wraps,3);
-        int filter=kind(arrays[2]->get(i).ref,"javax/microedition/m3g/Graphics3D$TextureFilters","Ljavax/microedition/m3g/Graphics3D$TextureFilter;",filters,2);
-        u.mip=kind(arrays[3]->get(i).ref,"javax/microedition/m3g/Graphics3DPipelines$MipmapModes","Ljavax/microedition/m3g/Graphics3DPipelines$MipmapMode;",mips,2);
-        s.blend=kind(arrays[4]->get(i).ref,"javax/microedition/m3g/Graphics3DPipelines$TextureBlenders","Ljavax/microedition/m3g/Graphics3DPipelines$TextureBlender;",blends,10);
-        if(s.wrapper<=0||filter<=0||u.mip<0||s.blend<0){reason=Callback;return false;}
-        s.linear=filter==2;s.rs=arrays[5]->get(i).i!=0;s.rt=arrays[6]->get(i).i!=0;
-        int color;if(!m3g_int(tr,"blendColor","I",color))return false;s.blendColor=uint32_t(color);
-        float* fs[]={&u.s,&u.t,&u.ds,&u.dt,&u.sx,&u.tx,&u.sy,&u.ty};
-        for(int j=0;j<8;++j){*fs[j]=bits_f(floats[j]->get(i).i);if(!std::isfinite(*fs[j])){reason=Coordinate;return false;}}
-        if(!level(m3g_ref(tr,"texImage","Ljavax/microedition/m3g/Image2D;"),target,u.base,reason))return false;
-        if(u.mip){
-            auto* ls=m3g_array(m3g_ref(tr,"mipmaps","[Ljavax/microedition/m3g/Image2D;"),"[Ljavax/microedition/m3g/Image2D;",1);
-            if(!ls||ls->size()>MaxLevels)return false;
-            u.level_count=int(ls->size());
-            for(int j=0;j<u.level_count;++j){
-                if(!level(ls->get(j).ref,target,u.levels[j],reason))return false;
-                const int shift=u.base.shift-u.levels[j].shift;
-                if(shift<0||shift>30)return false;
+        const int wref=arrays[1]->get(i).ref,fref=arrays[2]->get(i).ref,
+                  mref=arrays[3]->get(i).ref,bref=arrays[4]->get(i).ref;
+        const bool rs=arrays[5]->get(i).i!=0,rt=arrays[6]->get(i).i!=0;
+        int color;if(!m3g_int(tr,"blendColor","I",color))return false;
+        const uint32_t blend_color=uint32_t(color);
+        const int wrapper=kind(wref,"javax/microedition/m3g/Graphics3DPipelines$TextureWrappers","Ljavax/microedition/m3g/Graphics3DPipelines$TextureWrapper;",wraps,3);
+        const int filter=kind(fref,"javax/microedition/m3g/Graphics3D$TextureFilters","Ljavax/microedition/m3g/Graphics3D$TextureFilter;",filters,2);
+        const int mip=kind(mref,"javax/microedition/m3g/Graphics3DPipelines$MipmapModes","Ljavax/microedition/m3g/Graphics3DPipelines$MipmapMode;",mips,2);
+        const int blend=kind(bref,"javax/microedition/m3g/Graphics3DPipelines$TextureBlenders","Ljavax/microedition/m3g/Graphics3DPipelines$TextureBlender;",blends,10);
+        if(wrapper<=0||filter<=0||mip<0||blend<0){reason=Callback;return false;}
+        const int tex_image=m3g_ref(tr,"texImage","Ljavax/microedition/m3g/Image2D;");
+        ArrayStorage* mipmaps=nullptr;int level_count=0;
+        if(mip){
+            mipmaps=m3g_array(m3g_ref(tr,"mipmaps","[Ljavax/microedition/m3g/Image2D;"),"[Ljavax/microedition/m3g/Image2D;",1);
+            if(!mipmaps||mipmaps->size()>MaxLevels)return false;
+            level_count=int(mipmaps->size());
+        }
+        UnitCacheEntry& ce=unit_cache_slot(tr);
+        bool hit=!unit_cache_reference&&ce.tex==tr&&ce.tex_image==tex_image&&
+                 ce.mip==mip&&ce.level_count==level_count&&ce.blend_color==blend_color&&
+                 ce.repeat_s==rs&&ce.repeat_t==rt&&
+                 ce.refs[0]==wref&&ce.refs[1]==fref&&ce.refs[2]==mref&&ce.refs[3]==bref;
+        if(hit){
+            hit=live_level_matches(tex_image,ce.base);
+            for(int j=0;j<ce.level_count&&hit;++j)
+                hit=live_level_matches(ce.level_refs[j],ce.levels[j]);
+            if(hit&&mipmaps){
+                if(int(mipmaps->size())!=ce.level_count) hit=false;
+                for(int j=0;j<ce.level_count&&hit;++j) hit=ce.level_refs[j]==mipmaps->get(j).ref;
             }
         }
+        if(hit){
+            if(ce.base.pixels==target){reason=Alias;return false;}
+            for(int j=0;j<ce.level_count;++j)if(ce.levels[j].pixels==target){reason=Alias;return false;}
+            u.sampler=ce.sampler;u.mip=ce.mip;u.base=ce.base;u.level_count=ce.level_count;
+            for(int j=0;j<ce.level_count;++j)u.levels[j]=ce.levels[j];
+            ++unit_cache_stats.hits;
+        }else{
+            ++unit_cache_stats.misses;
+            auto& s=u.sampler;
+            s.wrapper=wrapper;s.blend=blend;s.linear=filter==2;s.rs=rs;s.rt=rt;s.blendColor=blend_color;
+            u.mip=mip;u.level_count=0;
+            if(!level(tex_image,target,u.base,reason))return false;
+            if(mip){
+                u.level_count=level_count;
+                for(int j=0;j<level_count;++j){
+                    if(!level(mipmaps->get(j).ref,target,u.levels[j],reason))return false;
+                    const int shift=u.base.shift-u.levels[j].shift;
+                    if(shift<0||shift>30)return false;
+                }
+            }
+            if(!unit_cache_reference){
+                ce.tex=tr;ce.tex_image=tex_image;ce.mip=mip;ce.level_count=u.level_count;
+                ce.blend_color=blend_color;ce.repeat_s=rs;ce.repeat_t=rt;
+                ce.refs[0]=wref;ce.refs[1]=fref;ce.refs[2]=mref;ce.refs[3]=bref;
+                ce.sampler=u.sampler;ce.base=u.base;
+                for(int j=0;j<u.level_count;++j){ce.levels[j]=u.levels[j];ce.level_refs[j]=mipmaps->get(j).ref;}
+                ++unit_cache_stats.stores;
+            }
+        }
+        float* fs[]={&u.s,&u.t,&u.ds,&u.dt,&u.sx,&u.tx,&u.sy,&u.ty};
+        for(int j=0;j<8;++j){*fs[j]=bits_f(floats[j]->get(i).i);if(!std::isfinite(*fs[j])){reason=Coordinate;return false;}}
     }
+    if(marks&&now_us){const uint64_t t=uint64_t(now_us());marks->units_us=t>=mark0+marks->meta_us?t-mark0-marks->meta_us:0;}
     return true;
 }
-static bool sample_unit(TextureUnit& u,const TextureBatch& b,float inv,int x,int y,uint32_t& paint) {
-    auto s=u.sampler;s.s=mul(u.s,inv);s.t=mul(u.t,inv);
-    if(!bounded(s.s)||!bounded(s.t))return false;
+template <bool Plain>
+static inline bool sample_unit_t(const TextureUnit& u,const TextureBatch& b,float inv,int x,int y,uint32_t& paint) {
+    using m3g_texture238::add_t;
+    using m3g_texture238::sub_t;
+    using m3g_texture238::mul_t;
+    float fs=mul_t<Plain>(u.s,inv),ft=mul_t<Plain>(u.t,inv);
+    if(!bounded(fs)||!bounded(ft))return false;
     const Level* image=&u.base;
     if(u.mip){
-        float dx=mul(sub(u.sx,mul(s.s,b.wx)),inv),tx=mul(sub(u.tx,mul(s.t,b.wx)),inv);
-        float dy=mul(sub(u.sy,mul(s.s,b.wy)),inv),ty=mul(sub(u.ty,mul(s.t,b.wy)),inv);
+        float dx=mul_t<Plain>(sub_t<Plain>(u.sx,mul_t<Plain>(fs,b.wx)),inv),tx=mul_t<Plain>(sub_t<Plain>(u.tx,mul_t<Plain>(ft,b.wx)),inv);
+        float dy=mul_t<Plain>(sub_t<Plain>(u.sy,mul_t<Plain>(fs,b.wy)),inv),ty=mul_t<Plain>(sub_t<Plain>(u.ty,mul_t<Plain>(ft,b.wy)),inv);
         float measure;
-        if(u.mip==1){float xx=add(mul(dx,dx),mul(tx,tx)),yy=add(mul(dy,dy),mul(ty,ty));measure=xx>yy?xx:yy;}
-        else measure=sub(mul(dx,ty),mul(tx,dy));
+        if(u.mip==1){float xx=add_t<Plain>(mul_t<Plain>(dx,dx),mul_t<Plain>(tx,tx)),yy=add_t<Plain>(mul_t<Plain>(dy,dy),mul_t<Plain>(ty,ty));measure=xx>yy?xx:yy;}
+        else measure=sub_t<Plain>(mul_t<Plain>(dx,ty),mul_t<Plain>(tx,dy));
         if(!std::isfinite(measure))return false;
         uint32_t raw=uint32_t(f_bits(measure));if(u.mip==2)raw&=0x7fffffffu;raw-=0x3f800000u;
         int lod=int((raw&~uint32_t(sar(raw,31)))>>24);
@@ -132,17 +220,27 @@ static bool sample_unit(TextureUnit& u,const TextureBatch& b,float inv,int x,int
         if(lod<0)return false;
         image=&u.levels[std::min(lod,u.level_count-1)];
         const unsigned shift=unsigned(u.base.shift-image->shift);
-        s.s=float(sar(uint32_t(int32_t(s.s)),shift));s.t=float(sar(uint32_t(int32_t(s.t)),shift));
+        const int32_t isx=sar(uint32_t(int32_t(fs)),shift),isy=sar(uint32_t(int32_t(ft)),shift);
+        if(!u.sampler.linear){
+            if(u.sampler.wrapper==3&&(isx<-32000||isx>32000||isy<-32000||isy>32000))return false;
+            paint=m3g_texture238::blend(paint,m3g_texture238::sample_nearest_int(u.sampler,image->pixels,image->raw_pixels,image->w,image->h,isx,isy),u.sampler);
+            return true;
+        }
+        fs=float(isx);ft=float(isy);
     }
-    if(s.wrapper==3&&(s.s<-32000||s.s>32000||s.t<-32000||s.t>32000))return false;
-    s.w=image->w;s.h=image->h;s.pixels=image->pixels;
-    paint=m3g_texture238::blend(paint,m3g_texture238::sample(s),s);
+    if(u.sampler.wrapper==3&&(fs<-32000||fs>32000||ft<-32000||ft>32000))return false;
+    paint=m3g_texture238::blend(paint,m3g_texture238::sample_raw<Plain>(u.sampler,image->pixels,image->raw_pixels,image->w,image->h,fs,ft),u.sampler);
     return true;
 }
+static bool sample_unit(TextureUnit& u,const TextureBatch& b,float inv,int x,int y,uint32_t& paint) {
+    if(m3g_float_rounding::plain)return sample_unit_t<true>(u,b,inv,x,y,paint);
+    return sample_unit_t<false>(u,b,inv,x,y,paint);
+}
 // Java f2i then i2s, including saturation, NaN and short wrap. No C++ UB.
-static int depth_short(float f) {
-    int32_t i=std::isnan(f)?0:f>=2147483648.0f?INT32_MAX:f<=-2147483648.0f?INT32_MIN:int32_t(f);
-    int v=int(uint32_t(i)&65535u);return v>=32768?v-65536:v;
+static inline int depth_short(float f) {
+    if(f>-2147483648.0f&&f<2147483648.0f)return int(int16_t(int32_t(f)));
+    int32_t i=std::isnan(f)?0:f>=2147483648.0f?INT32_MAX:INT32_MIN;
+    return int(int16_t(i));
 }
 static uint32_t composite(uint32_t bg,uint32_t fg,int alpha,int mode) {
     constexpr uint32_t m=0x00ff00ffu;

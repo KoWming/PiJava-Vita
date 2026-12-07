@@ -79,6 +79,7 @@ static void refresh_thread(JavaThreadContext& t) {
     }
     if(t.state==ThreadState::Blocked) {
         auto& m=VMS_EXEC(g_monitors)[t.monitor];
+        obj_mark_aux(t.monitor,Obj::AuxMonitor);
         if(!m.owner || m.owner==&t) {
             if(t.reacquire) { m.owner=&t; m.depth=t.restore_depth; }
             t.monitor=0; t.restore_depth=0; t.reacquire=false; t.state=ThreadState::Runnable;
@@ -88,10 +89,11 @@ static void refresh_thread(JavaThreadContext& t) {
             speed_frame_wait_cancel_request(t);t.frame_prep.reset();
         }
     }
-    if(was_sleeping && t.state==ThreadState::Runnable)t.frame_prep.woke(paint_clock_us());
+    if(was_sleeping && t.state==ThreadState::Runnable){t.frame_prep.woke(paint_clock_us());diag_probe::sleep_end();}
 }
 static bool monitor_enter(int ref) {
     auto& t=current_context(); auto& m=VMS_EXEC(g_monitors)[ref];
+    obj_mark_aux(ref,Obj::AuxMonitor);
     if(!m.owner || m.owner==&t) { m.owner=&t; ++m.depth; return true; }
     t.state=ThreadState::Blocked; t.monitor=ref; t.restore_depth=1; t.reacquire=false;
     return false;
@@ -336,6 +338,19 @@ static void thread_native(Method* method,Frame& fr) {
         t.wake=join&&ms==0?0:thread_deadline(ms);
         t.state=join?ThreadState::Joining:(ms?ThreadState::Sleeping:ThreadState::Runnable);
         t.join_target=join?arg(0).ref:0;
+        if(!join&&ms>0)diag_probe::sleep_begin(ms);
+        if(!join&&ms>0){
+            // R93: what the scheduler actually handed to this sleep. `due` is an
+            // absolute paint clock deadline, so the remaining wall time is the
+            // honest wait the game asked the VM for; `ms*1000` is the request
+            // when no speed deadline applies.
+            if(VMS_EXEC(g_timing_on)){
+                const int64_t now=paint_clock_us();
+                const int64_t wait=t.wake_us>0?std::max<int64_t>(0,t.wake_us-now):ms*1000;
+                VMS_EXEC(g_sleep_wait_us)+=uint64_t(wait);
+                ++VMS_EXEC(g_sleep_calls);
+            }
+        }
         suspend_current(ms==0);return;
     }
     die("native Thread."+name);

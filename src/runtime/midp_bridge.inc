@@ -1,6 +1,360 @@
 // Java native API and host-service boundary; original Java call/exception contracts.
 // Included once by the runtime composition unit; not a standalone TU.
-static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
+// R96: outermost native dispatch wall clock; nested calls do not double count.
+struct bridge_window_scope {
+    int64_t started_us; bool outermost; bool inpaint; uintptr_t key;
+    bridge_window_scope(const Method* m) : started_us(0), outermost(false), inpaint(false),
+        key(reinterpret_cast<uintptr_t>(m)) {
+        if (VMS_EXEC(g_timing_on) && VMS_EXEC(g_bridge_depth) == 0) {
+            outermost = true; started_us = paint_clock_us();
+            inpaint = VMS_RS(g_paint_depth) > 0;
+        }
+        ++VMS_EXEC(g_bridge_depth);
+    }
+    ~bridge_window_scope() {
+        if (--VMS_EXEC(g_bridge_depth) == 0 && outermost && VMS_EXEC(g_timing_on)) {
+            const int64_t spent = paint_clock_us() - started_us;
+            if (spent > 0) {
+                VMS_EXEC(g_bridge_us) += uint64_t(spent);
+                ++VMS_EXEC(g_bridge_calls);
+                if (inpaint || VMS_RS(g_paint_depth) > 0) VMS_EXEC(g_bridge_inpaint_us) += uint64_t(spent);
+                else VMS_EXEC(g_bridge_outpaint_us) += uint64_t(spent);
+                // R98: fixed 16-slot per-Method attribution (diagnostic only).
+                bridge_top_table& top = VMS_EXEC(g_bridge_top);
+                int slot = -1;
+                for (int i = 0; i < top.n; ++i) if (top.key[i] == key) { slot = i; break; }
+                if (slot < 0 && top.n < 16) { slot = top.n++; top.key[slot] = key; }
+                if (slot >= 0) { top.us[slot] += uint64_t(spent); ++top.calls[slot]; }
+                else top.other_us += uint64_t(spent);
+            }
+        }
+    }
+};
+
+namespace j2me_rms_fast_cache {
+struct Entry {
+    bool modern = false;
+    bool has_bytes = false;
+    bool deleted = false;
+    bool known_absent = false;
+    int64_t mtime_sec = -1;
+    std::vector<uint8_t> bytes;
+};
+static inline std::string g_verified_suite_dir;
+static inline std::unordered_map<std::string, Entry> g_entries;
+
+struct AsyncJob {
+    bool is_delete = false;
+    bool write_tombstone = false;
+    std::string path;
+    std::string previous;
+    std::string tombstone;
+    std::vector<uint8_t> bytes;
+};
+
+static inline bool commit_job_to_disk(const AsyncJob& job) noexcept {
+    if (job.write_tombstone) {
+        struct stat tst{};
+        if (::stat(job.tombstone.c_str(), &tst) != 0 && errno == ENOENT) {
+            const std::string ttmp = job.tombstone + ".tmp";
+            if (FILE* f = std::fopen(ttmp.c_str(), "wb")) {
+                const char marker[] = "deleted\n";
+                bool ok = std::fwrite(marker, 1, sizeof(marker) - 1, f) == sizeof(marker) - 1;
+                if (std::fflush(f) != 0) ok = false;
+                if (std::fclose(f) != 0) ok = false;
+                if (ok) {
+                    if (::stat(job.tombstone.c_str(), &tst) == 0) (void)std::remove(ttmp.c_str());
+                    else if (std::rename(ttmp.c_str(), job.tombstone.c_str()) != 0) (void)std::remove(ttmp.c_str());
+                } else {
+                    (void)std::remove(ttmp.c_str());
+                }
+            }
+        }
+    }
+    if (job.is_delete) {
+        struct stat st{};
+        if (::stat(job.previous.c_str(), &st) == 0 && S_ISREG(st.st_mode)) (void)std::remove(job.previous.c_str());
+        if (::stat(job.path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) (void)std::remove(job.path.c_str());
+        return true;
+    }
+    const std::string temporary = job.path + ".tmp";
+    FILE* out = std::fopen(temporary.c_str(), "wb");
+    if (!out) return false;
+    const size_t length = job.bytes.size();
+    bool failed = length && std::fwrite(job.bytes.data(), 1, length, out) != length;
+    if (std::fflush(out) != 0) failed = true;
+    if (std::fclose(out) != 0) failed = true;
+    if (!failed) {
+        struct stat existing{};
+        const bool target_exists = (::stat(job.path.c_str(), &existing) == 0 && S_ISREG(existing.st_mode));
+#ifdef J2ME_HOST_VITA
+        const bool direct_swap = target_exists;
+#else
+        const bool direct_swap = false;
+#endif
+        if (direct_swap || std::rename(temporary.c_str(), job.path.c_str()) != 0) {
+            failed = true;
+            if (target_exists || (::stat(job.path.c_str(), &existing) == 0 && S_ISREG(existing.st_mode))) {
+                struct stat prior{};
+                const int prior_rc = ::stat(job.previous.c_str(), &prior);
+                bool ready = (prior_rc != 0 && errno == ENOENT);
+                if (prior_rc == 0 && S_ISREG(prior.st_mode)) ready = (std::remove(job.previous.c_str()) == 0);
+                if (ready && std::rename(job.path.c_str(), job.previous.c_str()) == 0) {
+                    if (std::rename(temporary.c_str(), job.path.c_str()) == 0) {
+                        failed = false;
+                        (void)std::remove(job.previous.c_str());
+                    } else {
+                        (void)std::rename(job.previous.c_str(), job.path.c_str());
+                    }
+                }
+            }
+        }
+    }
+    if (failed) {
+        (void)std::remove(temporary.c_str());
+        return false;
+    }
+    return true;
+}
+
+class RmsAsyncWorker {
+public:
+    std::atomic<uint64_t> enqueued{0}, committed{0}, coalesced{0}, failures{0};
+
+    void enqueue(AsyncJob&& job) {
+        if (!ensure_started()) {
+            ++enqueued;
+            if (commit_job_to_disk(job)) ++committed;
+            else ++failures;
+            return;
+        }
+#ifdef J2ME_HOST_VITA
+        if (sceKernelLockMutex(mutex_, 1, nullptr) >= 0) {
+            push_locked(std::move(job));
+            sceKernelUnlockMutex(mutex_, 1);
+            (void)sceKernelSignalSema(wake_sema_, 1);
+        } else {
+            if (commit_job_to_disk(job)) ++committed;
+            else ++failures;
+        }
+#else
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            push_locked(std::move(job));
+        }
+        wake_cv_.notify_one();
+#endif
+    }
+
+    void flush_all() {
+        if (!started_) return;
+#ifdef J2ME_HOST_VITA
+        for (;;) {
+            if (sceKernelLockMutex(mutex_, 1, nullptr) < 0) return;
+            const bool done = queue_.empty() && !busy_;
+            sceKernelUnlockMutex(mutex_, 1);
+            if (done) return;
+            (void)sceKernelSignalSema(wake_sema_, 1);
+            SceUInt timeout = 10000;
+            (void)sceKernelWaitSema(idle_sema_, 1, &timeout);
+        }
+#else
+        std::unique_lock<std::mutex> lk(mu_);
+        idle_cv_.wait(lk, [&] { return queue_.empty() && !busy_; });
+#endif
+    }
+
+    void shutdown() {
+        if (!started_) return;
+        flush_all();
+#ifdef J2ME_HOST_VITA
+        stop_.store(true, std::memory_order_release);
+        if (wake_sema_ >= 0) (void)sceKernelSignalSema(wake_sema_, 1);
+        if (thread_ >= 0) (void)sceKernelWaitThreadEnd(thread_, nullptr, nullptr);
+        destroy_vita_handles();
+#else
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        wake_cv_.notify_all();
+        if (th_.joinable()) th_.join();
+#endif
+        started_ = false;
+    }
+
+#ifndef J2ME_HOST_VITA
+    ~RmsAsyncWorker() { shutdown(); }
+#endif
+
+private:
+    bool started_ = false;
+    bool busy_ = false;
+    std::deque<AsyncJob> queue_;
+#ifdef J2ME_HOST_VITA
+    std::atomic<bool> stop_{false};
+    SceUID mutex_ = -1, wake_sema_ = -1, idle_sema_ = -1, thread_ = -1;
+
+    void destroy_vita_handles() {
+        if (thread_ >= 0) { (void)sceKernelDeleteThread(thread_); thread_ = -1; }
+        if (idle_sema_ >= 0) { (void)sceKernelDeleteSema(idle_sema_); idle_sema_ = -1; }
+        if (wake_sema_ >= 0) { (void)sceKernelDeleteSema(wake_sema_); wake_sema_ = -1; }
+        if (mutex_ >= 0) { (void)sceKernelDeleteMutex(mutex_); mutex_ = -1; }
+    }
+    static int vita_worker_entry(SceSize, void* argp) {
+        RmsAsyncWorker* self = *static_cast<RmsAsyncWorker**>(argp);
+        self->worker_loop_vita();
+        return 0;
+    }
+    void worker_loop_vita() {
+        for (;;) {
+            if (sceKernelLockMutex(mutex_, 1, nullptr) < 0) break;
+            if (queue_.empty()) {
+                busy_ = false;
+                const bool stopping = stop_.load(std::memory_order_acquire);
+                sceKernelUnlockMutex(mutex_, 1);
+                (void)sceKernelSignalSema(idle_sema_, 1);
+                if (stopping) break;
+                SceUInt timeout = 250000;
+                (void)sceKernelWaitSema(wake_sema_, 1, &timeout);
+                continue;
+            }
+            AsyncJob job = std::move(queue_.front());
+            queue_.pop_front();
+            busy_ = true;
+            sceKernelUnlockMutex(mutex_, 1);
+            if (commit_job_to_disk(job)) committed.fetch_add(1, std::memory_order_relaxed);
+            else failures.fetch_add(1, std::memory_order_relaxed);
+            if (sceKernelLockMutex(mutex_, 1, nullptr) >= 0) {
+                if (queue_.empty()) {
+                    busy_ = false;
+                    sceKernelUnlockMutex(mutex_, 1);
+                    (void)sceKernelSignalSema(idle_sema_, 1);
+                } else {
+                    sceKernelUnlockMutex(mutex_, 1);
+                }
+            }
+        }
+    }
+#else
+    bool stop_ = false;
+    std::mutex mu_;
+    std::condition_variable wake_cv_, idle_cv_;
+    std::thread th_;
+    void worker_loop_host() {
+        for (;;) {
+            AsyncJob job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                wake_cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+                if (queue_.empty()) {
+                    busy_ = false;
+                    idle_cv_.notify_all();
+                    if (stop_) break;
+                    continue;
+                }
+                job = std::move(queue_.front());
+                queue_.pop_front();
+                busy_ = true;
+            }
+            if (commit_job_to_disk(job)) committed.fetch_add(1, std::memory_order_relaxed);
+            else failures.fetch_add(1, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (queue_.empty()) {
+                    busy_ = false;
+                    idle_cv_.notify_all();
+                }
+            }
+        }
+    }
+#endif
+
+    void push_locked(AsyncJob&& job) {
+        enqueued.fetch_add(1, std::memory_order_relaxed);
+        for (auto& existing : queue_) {
+            if (existing.path == job.path) {
+                existing.write_tombstone = existing.write_tombstone || job.write_tombstone || job.is_delete;
+                existing.is_delete = job.is_delete;
+                existing.bytes = std::move(job.bytes);
+                coalesced.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+        queue_.push_back(std::move(job));
+    }
+
+    bool ensure_started() {
+        if (started_) return true;
+#ifdef J2ME_HOST_VITA
+        stop_.store(false, std::memory_order_relaxed);
+        busy_ = false;
+        mutex_ = sceKernelCreateMutex("PiJavaRmsMu", 0, 0, nullptr);
+        wake_sema_ = mutex_ >= 0 ? sceKernelCreateSema("PiJavaRmsWake", 0, 0, 64, nullptr) : -1;
+        idle_sema_ = wake_sema_ >= 0 ? sceKernelCreateSema("PiJavaRmsIdle", 0, 0, 64, nullptr) : -1;
+        thread_ = idle_sema_ >= 0 ? sceKernelCreateThread("PiJavaRmsWorker", vita_worker_entry,
+            0x10000106, 128 * 1024, 0, SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT, nullptr) : -1;
+        if (thread_ < 0) { destroy_vita_handles(); return false; }
+        RmsAsyncWorker* self = this;
+        if (sceKernelStartThread(thread_, sizeof(self), &self) < 0) { destroy_vita_handles(); return false; }
+        started_ = true;
+        return true;
+#else
+        stop_ = false;
+        busy_ = false;
+        th_ = std::thread([this] { worker_loop_host(); });
+        started_ = true;
+        return true;
+#endif
+    }
+};
+
+static inline RmsAsyncWorker g_worker;
+
+static inline bool enabled() noexcept {
+    static const int env = []() {
+        const char* e = std::getenv("J2ME_RMS_FAST_CACHE");
+        if (!e || !*e) return -1;
+        return (*e != '0') ? 1 : 0;
+    }();
+    if (env >= 0) return env != 0;
+#ifdef J2ME_HOST_VITA
+    return true;
+#else
+    return false;
+#endif
+}
+static inline bool async_enabled() noexcept {
+    static const int env = []() {
+        const char* e = std::getenv("J2ME_RMS_ASYNC");
+        if (!e || !*e) return -1;
+        return (*e != '0') ? 1 : 0;
+    }();
+    if (env >= 0) return env != 0;
+#ifdef J2ME_HOST_VITA
+    static const bool sync_ref = (j2me_paths::root_entry_stat("rms-sync.reference.enable") == 0);
+    return !sync_ref;
+#else
+    return false;
+#endif
+}
+static inline bool is_rms2_magic(const uint8_t* p, size_t n) noexcept {
+    return n >= 4u && p[0] == 0xd2 && p[1] == 0x4d && p[2] == 0x53 && p[3] == 0x32;
+}
+static inline void flush_all() {
+    g_worker.flush_all();
+}
+static inline void shutdown() {
+    g_worker.shutdown();
+}
+static inline void clear() {
+    g_worker.flush_all();
+    g_verified_suite_dir.clear();
+    g_entries.clear();
+}
+} // namespace j2me_rms_fast_cache
+
+static void call_native(Method* m, Frame& fr, const Frame* caller = nullptr) { P61_SCOPE(2, m); bridge_window_scope bridge_window(m);
     Class& native_owner=VMS_CL(g_classes)[m->class_id];
     const std::string& cn = native_owner.name;
     if(J2ME_OPT_NATIVE_CLASS_CACHE && native_owner.native_id==NativeClassId::Unresolved)
@@ -9,6 +363,8 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
         return J2ME_OPT_NATIVE_CLASS_CACHE ? native_owner.native_id==id : cn==name;
     };
     const std::string& name = m->name;
+    const bool paint_split_graphics=paint_split::enabled&&cn=="javax/microedition/lcdui/Graphics";
+    paint_split::Scope paint_split_scope(paint_split_graphics?paint_split::bucket(m->name):-1);
     auto arg = [&](int i) -> Value { return i < (int)fr.locals.size() ? fr.locals[i] : Value{}; };
     auto ret_ref = [&](int r) { fr.stack.push_back(Value::of_ref(r)); };
     auto ret_i = [&](int v) { fr.stack.push_back(Value::of_i(v)); };
@@ -83,7 +439,16 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
         else if(name=="_clearToTarget")ret_i(m3g_clear_to_target(gfx,arg(1).ref,arg(2).ref,arg(3).i!=0));
         else if(name=="_drawTriangle")ret_i(m3g_draw_triangle(gfx,arg(1).ref,arg(2).ref,arg(3).i,
             arg(4).i!=0,arg(5).i!=0,arg(6).i!=0));
-        else if(name=="_readTarget")ret_ref(m3g_read_target(gfx));
+        else if(name=="_readTarget") {
+            int g3d_ref = 0;
+            if (caller && caller->method && caller->method->class_id == m->class_id &&
+                caller->method->name == "bindTarget" && caller->method->desc == "(Ljava/lang/Object;ZI)V" &&
+                !(caller->method->flags & 0x0008) &&
+                m->desc == "(Ljavax/microedition/lcdui/Graphics;)[I" && !caller->locals.empty()) {
+                g3d_ref = caller->locals[0].ref;
+            }
+            ret_ref(m3g_read_target(g3d_ref, gfx, m3g_batch4::scene5_enabled && !r4::state.active));
+        }
         else if(name=="_targetWidth"||name=="_targetHeight") {
             int w=0,h=0;pixels_of(m3g_target(gfx),w,h);ret_i(name=="_targetWidth"?w:h);
         } else if(name=="_writeTarget") {
@@ -92,12 +457,30 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
         } else die("native Graphics3D."+name);
         return;
     }
+    if(native_match(NativeClassId::Micro3D,"com/mascotcapsule/micro3d/v3/Graphics3D") && (m->flags&0x0008)) {
+        if(name=="_targetWidth" && m->desc=="(Ljavax/microedition/lcdui/Graphics;)I"){ret_i(micro3d_target_dimension(arg(0).ref,false));return;}
+        if(name=="_targetHeight" && m->desc=="(Ljavax/microedition/lcdui/Graphics;)I"){ret_i(micro3d_target_dimension(arg(0).ref,true));return;}
+        if(name=="_readTarget" && m->desc=="(Ljavax/microedition/lcdui/Graphics;[I)Z"){ret_i(micro3d_read_target(arg(0).ref,arg(1).ref));return;}
+        if(name=="_writeTarget" && m->desc=="(Ljavax/microedition/lcdui/Graphics;[IIIII)Z"){
+            ret_i(micro3d_write_target(arg(0).ref,arg(1).ref,arg(2).i,arg(3).i,arg(4).i,arg(5).i));return;
+        }
+        die("native Micro3D Graphics3D."+name);return;
+    }
     if(native_match(NativeClassId::C3,"javax/microedition/m3g/Triangle") && (m->flags&0x0008)) {
         if(name=="_gather242" && m->desc=="([F[[FLjavax/microedition/m3g/VertexArray;Ljavax/microedition/m3g/VertexBuffer;IIIIZI)I") {
             ret_i(m3g_assembly242::gather(m->class_id,arg(0).ref,arg(1).ref,arg(2).ref,arg(3).ref,arg(4).i,arg(5).i,arg(6).i,arg(7).i,arg(8).i!=0,arg(9).i));return;
         }
         if(name=="_emit242" && m->desc=="(Ljavax/microedition/m3g/Triangle;[F[[F[IIZZZI)Z") {
             ret_i(m3g_assembly242::emit(arg(0).ref,arg(1).ref,arg(2).ref,arg(3).ref,arg(4).i,arg(5).i!=0,arg(6).i!=0,arg(7).i!=0,arg(8).i));return;
+        }
+        if(name=="_submeshEnabled242" && m->desc=="()Z") {
+            ret_i(m3g_submesh242::enabled());return;
+        }
+        if(name=="_submesh242" && m->desc=="([F[[FLjavax/microedition/m3g/Material;IZZ[FLjavax/microedition/m3g/VertexArray;Ljavax/microedition/m3g/Transform;Ljavax/microedition/m3g/M3GVector;[F[FI[I[IILjavax/microedition/m3g/VertexBuffer;ZZZLjavax/microedition/m3g/Appearance;Ljavax/microedition/m3g/Graphics3D;)Z") {
+            ret_i(m3g_submesh242::run_raster(m->class_id,arg(0).ref,arg(1).ref,arg(2).ref,arg(3).i,arg(4).i!=0,arg(5).i!=0,arg(6).ref,arg(7).ref,arg(8).ref,arg(9).ref,arg(10).ref,arg(11).ref,arg(12).i,arg(13).ref,arg(14).ref,arg(15).i,arg(16).ref,arg(17).i!=0,arg(18).i!=0,arg(19).i!=0,arg(20).ref,arg(21).ref));return;
+        }
+        if(name=="_submeshRasterDone242" && m->desc=="()Z") {
+            ret_i(m3g_submesh242::raster_done());return;
         }
     }
     if(native_match(NativeClassId::C3,"javax/microedition/m3g/Triangle") && name=="_lighting242" && m->desc=="([FLjavax/microedition/m3g/VertexArray;Ljavax/microedition/m3g/Transform;Ljavax/microedition/m3g/Material;IZZLjavax/microedition/m3g/M3GVector;[F[FI[IIIIIIII[I)Z" && (m->flags&0x0008)) {
@@ -120,7 +503,30 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
         int ref=arg(0).ref,from=arg(1).i,to=arg(2).i;
         if(!ref){throw_new("java/lang/NullPointerException","M3G fill");return;}
         if(from<0||to<from||size_t(to)>VMS_HEAP(g_heap)[ref].elems.size()){throw_new("java/lang/ArrayIndexOutOfBoundsException","M3G fill");return;}
-        for(int i=from;i<to;++i)VMS_HEAP(g_heap)[ref].elems.set(i,arg(3));return;
+        // Preserve the original null/range checks and empty-range arg access.
+        // This is the same native boundary, not an elision of Java clear/calls.
+        auto& fill = VMS_RS(m3g_primitive_fill);
+        if(from!=to && (fill.enabled || fill.observing)) {
+            const bool exact_method = (m->flags&0x0008) &&
+                ((name=="_fillInt" && m->desc=="([IIII)V") ||
+                 (name=="_fillShort" && m->desc=="([SIIS)V"));
+            if(m3g_fill::try_fill(fill, VMS_HEAP(g_heap)[ref].elems,
+                                 size_t(from), size_t(to-from), arg(3), exact_method,
+                                 r4::state.active, VMS_EXEC(g_execution_profile).enabled)) {
+                if (name == "_fillShort" && from == 0 && int16_t(arg(3).i) == 32767) {
+                    const auto& o = VMS_HEAP(g_heap)[ref];
+                    g_fresh_depth_clear.record(ref, o.generation, o.elems.content_version(), size_t(to));
+                }
+                return;
+            }
+        }
+        for(int i=from;i<to;++i)VMS_HEAP(g_heap)[ref].elems.set(i,arg(3));
+        if (name == "_fillShort" && from == 0 && to > 0 && int16_t(arg(3).i) == 32767 &&
+            !r4::state.active && !VMS_EXEC(g_execution_profile).enabled) {
+            const auto& o = VMS_HEAP(g_heap)[ref];
+            g_fresh_depth_clear.record(ref, o.generation, o.elems.content_version(), size_t(to));
+        }
+        return;
     }
     if(native_match(NativeClassId::C6,"java/lang/Object")&&name=="clone") {
         int self=arg(0).ref;
@@ -131,7 +537,7 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
         if(VMS_HEAP(g_heap)[self].is_array) {
             std::string desc=VMS_HEAP(g_heap)[self].array_desc;size_t n=VMS_HEAP(g_heap)[self].elems.size();
             copy=alloc_array(desc,n);VMS_HEAP(g_heap)[copy].elems.copy_from(VMS_HEAP(g_heap)[self].elems,0,0,n);
-        } else {copy=alloc_obj(VMS_HEAP(g_heap)[self].cls);const uint32_t gen=VMS_HEAP(g_heap)[copy].generation;VMS_HEAP(g_heap)[copy]=VMS_HEAP(g_heap)[self];VMS_HEAP(g_heap)[copy].generation=gen; // P2.5: identity stays the copy's own
+        } else {copy=alloc_obj(VMS_HEAP(g_heap)[self].cls);const uint32_t gen=VMS_HEAP(g_heap)[copy].generation;VMS_HEAP(g_heap)[copy]=VMS_HEAP(g_heap)[self];VMS_HEAP(g_heap)[copy].generation=gen;VMS_HEAP(g_heap)[copy].aux_flags=0;VMS_HEAP(g_heap)[copy].indexed_key=false; // P2.5: identity & host flags stay the copy's own
             if(!VMS_HEAP(g_heap)[copy].pixels.empty()){VMS_HEAP(g_heap)[copy].image_layout_version=VMS_HEAP(g_heap)[copy].image_content_version=resver::tick();++resver::g_stats.image_layout;}}
         ret_ref(copy);return;
     }
@@ -206,6 +612,7 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
                 }
                 VMS_RS(g_gfx_color)[self]=(arg(1).i<<16)|(arg(2).i<<8)|arg(3).i;
             } else VMS_RS(g_gfx_color)[self]=arg(1).i&0xffffff;
+            obj_mark_aux(self,Obj::AuxGfxState);
             gfx_opacity_set(self,255);
         } else if(name=="getColor")ret_i(state(VMS_RS(g_gfx_color))&0xffffff);
         else if(name=="fillRect") {
@@ -287,6 +694,7 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
             int left=int(std::max(int64_t(0),std::min(int64_t(tw),b.left)));
             int top=int(std::max(int64_t(0),std::min(int64_t(th),b.top)));
             VMS_RS(g_clip)[self]=Clip{left,top,int(std::max(int64_t(0),b.right-left)),int(std::max(int64_t(0),b.bottom-top)),true};
+            obj_mark_aux(self,Obj::AuxGfxState);
             if(VMS_RS(g_drawacc).on)VMS_RS(g_drawacc).clips++;
         } else if(name=="getClipX"||name=="getClipY"||name=="getClipWidth"||name=="getClipHeight") {
             auto it=VMS_RS(g_clip).find(self);const Clip* clip=it!=VMS_RS(g_clip).end()&&it->second.on?&it->second:nullptr;
@@ -294,7 +702,7 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
             else if(name=="getClipY")ret_i(coord(clip?clip->y:0,int_bits(0-uint32_t(ty))));
             else {pixels_of(target,tw,th);ret_i(name=="getClipWidth"?(clip?std::max(0,clip->w):tw):(clip?std::max(0,clip->h):th));}
         }
-        else if(name=="translate"){VMS_RS(g_gfx_tx)[self]=coord(tx,arg(1).i);VMS_RS(g_gfx_ty)[self]=coord(ty,arg(2).i);}
+        else if(name=="translate"){VMS_RS(g_gfx_tx)[self]=coord(tx,arg(1).i);VMS_RS(g_gfx_ty)[self]=coord(ty,arg(2).i);obj_mark_aux(self,Obj::AuxGfxState);}
         else if(name=="getTranslateX")ret_i(tx);
         else if(name=="getTranslateY")ret_i(ty);
         else die("native Graphics."+name);
@@ -307,7 +715,7 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
         int target = VMS_RS(g_gfx_target).count(gfx) ? VMS_RS(g_gfx_target)[gfx] : 0;
         int tx = VMS_RS(g_gfx_tx).count(gfx) ? VMS_RS(g_gfx_tx)[gfx] : 0;
         int ty = VMS_RS(g_gfx_ty).count(gfx) ? VMS_RS(g_gfx_ty)[gfx] : 0;
-        if (name == "setARGBColor") { if (gfx) {VMS_RS(g_gfx_color)[gfx] = arg(1).i;gfx_opacity_set(gfx,uint32_t(arg(1).i)>>24);} }
+        if (name == "setARGBColor") { if (gfx) {VMS_RS(g_gfx_color)[gfx] = arg(1).i;obj_mark_aux(gfx,Obj::AuxGfxState);gfx_opacity_set(gfx,uint32_t(arg(1).i)>>24);} }
         else if(name=="getAlphaComponent")ret_i(gfx_opacity(gfx));
         else if(name=="drawTriangle"||name=="fillTriangle"||name=="drawPolygon"||name=="fillPolygon") {
             int tw=0,th=0;auto* px=pixels_of(target,tw,th);if(!px)return;
@@ -412,6 +820,7 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
             ret_i(id);
         } else if (name == "nStart") {
             int old=VMS_PLAT(g_audio).state(h);bool ok=VMS_PLAT(g_audio).start(h);ret_i(ok);
+            if(ok) audio_notify_activity();
             if(ok && old!=j2me_audio::Engine::Started)audio_event("start handle="+std::to_string(h)+" media_us="+std::to_string(VMS_PLAT(g_audio).time(h)));
         } else if (name == "nStop") {
             int old=VMS_PLAT(g_audio).state(h);bool ok=VMS_PLAT(g_audio).stop(h);ret_i(ok);
@@ -444,7 +853,7 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
         else if (name == "nState") ret_i(VMS_PLAT(g_audio).state(h));
         else if (name == "nTone") {
             int id=VMS_PLAT(g_audio).playTone(h,arg(1).i,arg(2).i);
-            if (id>0) {VMS_PLAT(g_tones).insert(id);audio_event("tone handle="+std::to_string(id)+" note="+std::to_string(h)+" duration_ms="+std::to_string(arg(1).i));}
+            if (id>0) {audio_notify_activity();VMS_PLAT(g_tones).insert(id);audio_event("tone handle="+std::to_string(id)+" note="+std::to_string(h)+" duration_ms="+std::to_string(arg(1).i));}
             ret_i(id>0);
         } else die("native NativePlayer."+name);
         return;
@@ -627,6 +1036,15 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
         } else die("native GameCanvas." + name);
         return;
     }
+    if(native_match(NativeClassId::C16,"javax/microedition/lcdui/Canvas") &&
+       (name=="hasPointerEvents" || name=="hasPointerMotionEvents")) {
+#if defined(J2ME_HOST_VITA)
+        ret_i(1);
+#else
+        ret_i(0);
+#endif
+        return;
+    }
     if(native_match(NativeClassId::C16,"javax/microedition/lcdui/Canvas") && name=="setFullScreenMode") {
         const int self=arg(0).ref;ScreenMeta meta=screen_meta(VMS_HEAP(g_heap)[self].text);meta.full=arg(1).i!=0;screen_meta_set(self,meta);
         // This backend reserves no Canvas chrome in either mode. A mode toggle
@@ -636,6 +1054,9 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
     if (native_match(NativeClassId::C16,"javax/microedition/lcdui/Canvas") && name == "serviceRepaints") {
         // Complete the pending frame before the game can update/free its resources.
         // Calling from paint must not recursively paint the same pending request.
+        const bool service_timed=VMS_EXEC(g_timing_on);
+        const int64_t service_started_us=service_timed?paint_clock_us():0;
+        if(service_timed)++VMS_EXEC(g_service_calls);
         S0_HOOK(s0_service_enter(arg(0).ref == VMS_RS(g_current) && VMS_RS(g_repaint) && VMS_RS(g_paint_depth) == 0));
         if (arg(0).ref == VMS_RS(g_current) && VMS_RS(g_repaint) && VMS_RS(g_paint_depth) == 0) {
             S0_ENTRY(S0Trace::E_SERVICE);
@@ -643,6 +1064,7 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
             repaint_current();
         }
         S0_HOOK(s0_service_exit());
+        if(service_timed){ const int64_t d=paint_clock_us()-service_started_us; VMS_EXEC(g_service_us)+=uint64_t(d>0?d:0); }
         return;
     }
     if (native_match(NativeClassId::C16,"javax/microedition/lcdui/Canvas") && name == "repaint") {
@@ -1186,18 +1608,24 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
         };
         // Return absent separately from every inspection error. A failed stat
         // must never authorize migration, replacement, or resurrection.
-        auto inspect_file = [&](const std::string& filename) {
-            struct stat st;
-            if (traced_stat(filename.c_str(), &st) == 0) {
-                if (!S_ISREG(st.st_mode)) { rms_error("RMS path is not a regular file"); return -1; }
+        auto inspect_file_stat = [&](const std::string& filename, struct stat* out_st) {
+            struct stat local_st;
+            struct stat* st = out_st ? out_st : &local_st;
+            if (traced_stat(filename.c_str(), st) == 0) {
+                if (!S_ISREG(st->st_mode)) { rms_error("RMS path is not a regular file"); return -1; }
                 return 1;
             }
             if (errno == ENOENT) return 0;
             rms_error("cannot inspect RMS file"); return -1;
         };
+        auto inspect_file = [&](const std::string& filename) {
+            return inspect_file_stat(filename, nullptr);
+        };
+        const bool rms_cache_on = j2me_rms_fast_cache::enabled() && !VMS_DIAG(g_city_diag).enabled && !r4::state.active;
+        const bool rms_async_on = rms_cache_on && j2me_rms_fast_cache::async_enabled();
+        if (!rms_async_on) j2me_rms_fast_cache::flush_all();
         std::string directory;
 #ifdef J2ME_HOST_EMBEDDED
-        if (!ensure_directory(j2me_paths::root)) return;
         directory = j2me_paths::join("rms");
 #else
         const char* override_directory = std::getenv("J2ME_RMS_DIR");
@@ -1205,8 +1633,19 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
 #endif
         if(r4::state.active)directory=r4::state.dir+"/rms";
         std::string suite_directory = directory + "/suites/" + VMS_PLAT(g_rms_suite);
-        if (!ensure_directory(directory) || !ensure_directory(directory + "/suites") || !ensure_directory(suite_directory)) return;
+        auto ensure_all_rms_dirs = [&]() {
+#ifdef J2ME_HOST_EMBEDDED
+            if (!ensure_directory(j2me_paths::root)) return false;
+#endif
+            if (!ensure_directory(directory) || !ensure_directory(directory + "/suites") || !ensure_directory(suite_directory)) return false;
+            if (rms_cache_on) j2me_rms_fast_cache::g_verified_suite_dir = suite_directory;
+            return true;
+        };
+        if (!(rms_cache_on && j2me_rms_fast_cache::g_verified_suite_dir == suite_directory)) {
+            if (!ensure_all_rms_dirs()) return;
+        }
         if (name == "listRecordStores") {
+            j2me_rms_fast_cache::flush_all();
             std::vector<std::string> names;
             if (!j2me_rms::list_stores(suite_directory, names) || names.empty()) { ret_ref(0); return; }
             int array = alloc_array("[Ljava/lang/String;", names.size());
@@ -1229,18 +1668,26 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
         std::string previous = path + ".previous";
         std::string tombstone = path + ".deleted";
         if (name == "availableStoreSize") {
+            j2me_rms_fast_cache::flush_all();
             uint64_t bytes = 0, block = 1, legacy_backup = 0;
             if (!j2me_rms::free_bytes(suite_directory, bytes, block)) { ret_i(0); return; }
             struct stat target, backup;
             if (traced_stat(path.c_str(), &target) != 0 || !S_ISREG(target.st_mode) || target.st_size < 0) { ret_i(0); return; }
-            std::ifstream in;
-            {CityRmsPhase phase(rms_trace,"open_stream");in.open(path, std::ios::binary);const int e=errno;phase.end(in?0:-1,in?0:e);errno=e;}
-            CityRmsCloseProbe close_in(rms_trace,in);
-            unsigned char header[4] = {};
-            if (!in) { ret_i(0); return; }
-            {CityRmsPhase phase(rms_trace,"read",4);in.read(reinterpret_cast<char*>(header), 4);const int e=errno;phase.end(in.bad()?-1:0,in.bad()?e:0,in.gcount());errno=e;}
-            if (in.bad()) { ret_i(0); return; }
-            bool modern = in.gcount() == 4 && header[0] == 0xd2 && header[1] == 0x4d && header[2] == 0x53 && header[3] == 0x32;
+            bool modern = false;
+            if (rms_cache_on) {
+                auto it = j2me_rms_fast_cache::g_entries.find(path);
+                if (it != j2me_rms_fast_cache::g_entries.end() && it->second.modern) modern = true;
+            }
+            if (!modern) {
+                std::ifstream in;
+                {CityRmsPhase phase(rms_trace,"open_stream");in.open(path, std::ios::binary);const int e=errno;phase.end(in?0:-1,in?0:e);errno=e;}
+                CityRmsCloseProbe close_in(rms_trace,in);
+                unsigned char header[4] = {};
+                if (!in) { ret_i(0); return; }
+                {CityRmsPhase phase(rms_trace,"read",4);in.read(reinterpret_cast<char*>(header), 4);const int e=errno;phase.end(in.bad()?-1:0,in.bad()?e:0,in.gcount());errno=e;}
+                if (in.bad()) { ret_i(0); return; }
+                modern = in.gcount() == 4 && header[0] == 0xd2 && header[1] == 0x4d && header[2] == 0x53 && header[3] == 0x32;
+            }
             if (!modern) {
                 int status = traced_stat((path + ".v72.bak").c_str(), &backup);
                 if (status == 0 && !S_ISREG(backup.st_mode)) { ret_i(0); return; }
@@ -1254,8 +1701,83 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
             ret_i(j2me_rms::growth_available(bytes, block, arg(1).i, legacy_backup));
             return;
         }
+        if (rms_async_on) {
+            auto async_it = j2me_rms_fast_cache::g_entries.find(path);
+            if (name == "loadStore" && async_it != j2me_rms_fast_cache::g_entries.end()) {
+                if (async_it->second.deleted || async_it->second.known_absent) {
+                    ret_ref(0);
+                    return;
+                }
+                if (async_it->second.has_bytes) {
+                    const size_t nbytes = async_it->second.bytes.size();
+                    int arr = alloc_array("[B", nbytes);
+                    if (nbytes > 0) std::memcpy(VMS_HEAP(g_heap)[arr].elems.byte_data(), async_it->second.bytes.data(), nbytes);
+                    log_line("RMS load " + std::to_string(nbytes));
+                    ret_ref(arr);
+                    return;
+                }
+            } else if (name == "saveStore") {
+                int arr = arg(1).ref;
+                if (arr <= 0 || VMS_HEAP(g_heap)[arr].array_desc != "[B") {
+                    throw_new("java/lang/IllegalArgumentException", "RMS requires byte[]");
+                    return;
+                }
+                const size_t length = VMS_HEAP(g_heap)[arr].elems.size();
+                if (length <= 262144u && async_it != j2me_rms_fast_cache::g_entries.end() &&
+                    (async_it->second.modern || async_it->second.deleted || async_it->second.known_absent)) {
+                    const uint8_t* raw = reinterpret_cast<const uint8_t*>(VMS_HEAP(g_heap)[arr].elems.read_bytes());
+                    auto& e = async_it->second;
+                    if (e.has_bytes && !e.deleted && !e.known_absent && e.bytes.size() == length &&
+                        (length == 0 || std::memcmp(e.bytes.data(), raw, length) == 0)) {
+                        log_line("RMS save " + path + " bytes=" + std::to_string(length));
+                        return;
+                    }
+                    const bool need_tombstone = e.deleted;
+                    e.modern = e.modern || j2me_rms_fast_cache::is_rms2_magic(raw, length);
+                    e.has_bytes = true;
+                    e.deleted = false;
+                    e.known_absent = false;
+                    e.mtime_sec = -1;
+                    e.bytes.assign(raw, raw + length);
+                    j2me_rms_fast_cache::AsyncJob job;
+                    job.is_delete = false;
+                    job.write_tombstone = need_tombstone;
+                    job.path = path;
+                    job.previous = previous;
+                    job.tombstone = tombstone;
+                    job.bytes = e.bytes;
+                    j2me_rms_fast_cache::g_worker.enqueue(std::move(job));
+                    log_line("RMS save " + path + " bytes=" + std::to_string(length));
+                    return;
+                }
+            } else if (name == "deleteStore" && async_it != j2me_rms_fast_cache::g_entries.end()) {
+                auto& e = async_it->second;
+                const bool was_missing = e.deleted || e.known_absent || !e.has_bytes;
+                e.deleted = true;
+                e.known_absent = false;
+                e.has_bytes = false;
+                e.mtime_sec = -1;
+                e.bytes.clear();
+                j2me_rms_fast_cache::AsyncJob job;
+                job.is_delete = true;
+                job.write_tombstone = true;
+                job.path = path;
+                job.previous = previous;
+                job.tombstone = tombstone;
+                j2me_rms_fast_cache::g_worker.enqueue(std::move(job));
+                if (was_missing) {
+                    throw_new("javax/microedition/rms/RecordStoreNotFoundException", "RMS store does not exist");
+                    return;
+                }
+                log_line("RMS delete " + path);
+                return;
+            }
+            // First touch of this store path: drain any pending jobs before inspecting disk.
+            j2me_rms_fast_cache::flush_all();
+        }
         struct stat recovery_stat;
-        int target_status = inspect_file(path);
+        struct stat target_stat = {};
+        int target_status = inspect_file_stat(path, &target_stat);
         if (target_status < 0) return;
         if (target_status == 0) {
             int previous_status = inspect_file(previous);
@@ -1346,10 +1868,39 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
                 }
             }
             struct stat st;
-            if (traced_stat(path.c_str(), &st) != 0) {
-                if (errno == ENOENT) ret_ref(0);
-                else throw_new("javax/microedition/rms/RecordStoreException", "cannot inspect RMS file");
-                return;
+            if (rms_cache_on && target_status == 1) {
+                st = target_stat;
+                if (st.st_size < 0 || (uint64_t)st.st_size > INT32_MAX) {
+                    throw_new("javax/microedition/rms/RecordStoreException", "invalid RMS file size or type"); return;
+                }
+                auto it = j2me_rms_fast_cache::g_entries.find(path);
+                if (it != j2me_rms_fast_cache::g_entries.end() && it->second.has_bytes &&
+                    it->second.bytes.size() == (size_t)st.st_size &&
+                    (it->second.mtime_sec < 0 || it->second.mtime_sec == int64_t(st.st_mtime))) {
+                    if (it->second.mtime_sec < 0) it->second.mtime_sec = int64_t(st.st_mtime);
+                    const size_t nbytes = it->second.bytes.size();
+                    int arr = alloc_array("[B", nbytes);
+                    if (nbytes > 0) std::memcpy(VMS_HEAP(g_heap)[arr].elems.byte_data(), it->second.bytes.data(), nbytes);
+                    log_line("RMS load " + std::to_string(nbytes));
+                    ret_ref(arr);
+                    return;
+                }
+            } else {
+                if (traced_stat(path.c_str(), &st) != 0) {
+                    if (errno == ENOENT) {
+                        if (rms_cache_on) {
+                            auto& e = j2me_rms_fast_cache::g_entries[path];
+                            e.has_bytes = false;
+                            e.deleted = false;
+                            e.known_absent = true;
+                            e.mtime_sec = -1;
+                            e.bytes.clear();
+                        }
+                        ret_ref(0);
+                    }
+                    else throw_new("javax/microedition/rms/RecordStoreException", "cannot inspect RMS file");
+                    return;
+                }
             }
             if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > INT32_MAX) {
                 throw_new("javax/microedition/rms/RecordStoreException", "invalid RMS file size or type"); return;
@@ -1367,80 +1918,122 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
             CityRmsPhase allocate_java(rms_trace,"allocate_java",buf.size());
             int arr = alloc_array("[B", buf.size());allocate_java.end(0,0,buf.size());
             if (!buf.empty()) {CityRmsPhase copy(rms_trace,"copy",buf.size());std::memcpy(VMS_HEAP(g_heap)[arr].elems.byte_data(), buf.data(), buf.size());copy.end(0,0,buf.size());}
-            log_line("RMS load " + std::to_string(buf.size()));
+            if (rms_cache_on && buf.size() <= 262144u) {
+                auto& e = j2me_rms_fast_cache::g_entries[path];
+                e.modern = j2me_rms_fast_cache::is_rms2_magic(buf.data(), buf.size());
+                e.has_bytes = true;
+                e.deleted = false;
+                e.known_absent = false;
+                e.mtime_sec = int64_t(st.st_mtime);
+                e.bytes = std::move(buf);
+                log_line("RMS load " + std::to_string(e.bytes.size()));
+            } else {
+                if (rms_cache_on) j2me_rms_fast_cache::g_entries.erase(path);
+                log_line("RMS load " + std::to_string(buf.size()));
+            }
             ret_ref(arr);
         } else if (name == "saveStore") {
             int arr = arg(1).ref;
             if (arr <= 0 || VMS_HEAP(g_heap)[arr].array_desc != "[B") {
                 throw_new("java/lang/IllegalArgumentException", "RMS requires byte[]"); return;
             }
-            // 0.1.72 cannot read RMS2 snapshots. Preserve the exact first legacy
-            // snapshot once, before replacing it, so a device can be rolled back.
-            struct stat existing;
-            if (traced_stat(path.c_str(), &existing) == 0) {
-                if (!S_ISREG(existing.st_mode)) { throw_new("javax/microedition/rms/RecordStoreException", "RMS target is not a file"); return; }
-                std::ifstream original;
-            {CityRmsPhase phase(rms_trace,"open_stream");original.open(path, std::ios::binary);const int e=errno;phase.end(original?0:-1,original?0:e);errno=e;}
-            CityRmsCloseProbe close_original(rms_trace,original);
-                if (!original) { throw_new("javax/microedition/rms/RecordStoreException", "cannot inspect RMS format"); return; }
-                unsigned char header[4] = {};
-                {CityRmsPhase phase(rms_trace,"read",4);original.read(reinterpret_cast<char*>(header), 4);const int e=errno;phase.end(original.bad()?-1:0,original.bad()?e:0,original.gcount());errno=e;}
-                bool modern = original.gcount() == 4 && header[0] == 0xd2 && header[1] == 0x4d && header[2] == 0x53 && header[3] == 0x32;
-                if (original.bad()) { throw_new("javax/microedition/rms/RecordStoreException", "cannot read RMS format"); return; }
-                if (!modern) {
-                    std::string backup = path + ".v72.bak";
-                    struct stat saved;
-                    if (traced_stat(backup.c_str(), &saved) == 0) {
-                        if (!S_ISREG(saved.st_mode)) { throw_new("javax/microedition/rms/RecordStoreException", "legacy RMS backup is not a file"); return; }
-                    } else if (errno != ENOENT) {
-                        throw_new("javax/microedition/rms/RecordStoreException", "cannot inspect legacy RMS backup"); return;
-                    } else {
-                        std::string backup_tmp = backup + ".tmp";
-                        FILE* backup_out = traced_open(backup_tmp.c_str(), "wb");
-                        if (!backup_out) { throw_new("javax/microedition/rms/RecordStoreException", "cannot create legacy RMS backup"); return; }
-                        original.clear(); original.seekg(0);
-                        char block[4096];
-                        bool backup_failed = !original;
-                        while (!backup_failed && original) {
-                            {CityRmsPhase phase(rms_trace,"read",sizeof(block));original.read(block, sizeof(block));const int e=errno;phase.end(original.bad()?-1:0,original.bad()?e:0,original.gcount());errno=e;}
-                            std::streamsize got = original.gcount();
-                            if (got > 0 && traced_write(block, 1, (size_t)got, backup_out) != (size_t)got) backup_failed = true;
-                        }
-                        if (!original.eof() || original.bad()) backup_failed = true;
-                        if (traced_flush(backup_out) != 0) backup_failed = true;
-                        if (traced_close(backup_out) != 0) backup_failed = true;
-                        if (!backup_failed) {
-                            // Never replace an existing rollback backup.
-                            if (traced_stat(backup.c_str(), &saved) == 0) {
-                                if (!S_ISREG(saved.st_mode)) backup_failed = true;
-                                traced_remove(backup_tmp.c_str());
-                            }
-                            else if (errno != ENOENT || traced_rename(backup_tmp.c_str(), backup.c_str()) != 0) backup_failed = true;
-                        }
-                        if (backup_failed) {
-                            traced_remove(backup_tmp.c_str());
-                            throw_new("javax/microedition/rms/RecordStoreException", "cannot preserve legacy RMS backup"); return;
-                        }
-                        log_line("RMS legacy backup " + backup);
+            size_t length = VMS_HEAP(g_heap)[arr].elems.size();
+            bool known_modern = false;
+            if (rms_cache_on && target_status == 1) {
+                auto it = j2me_rms_fast_cache::g_entries.find(path);
+                if (it != j2me_rms_fast_cache::g_entries.end()) {
+                    known_modern = it->second.modern;
+                    if (it->second.has_bytes && it->second.bytes.size() == length &&
+                        (size_t)target_stat.st_size == length &&
+                        (it->second.mtime_sec < 0 || it->second.mtime_sec == int64_t(target_stat.st_mtime)) &&
+                        (length == 0 || std::memcmp(it->second.bytes.data(), VMS_HEAP(g_heap)[arr].elems.read_bytes(), length) == 0)) {
+                        if (it->second.mtime_sec < 0) it->second.mtime_sec = int64_t(target_stat.st_mtime);
+                        log_line("RMS save " + path + " bytes=" + std::to_string(length));
+                        return;
                     }
                 }
-            } else if (errno != ENOENT) {
-                throw_new("javax/microedition/rms/RecordStoreException", "cannot inspect RMS target"); return;
+            }
+            // 0.1.72 cannot read RMS2 snapshots. Preserve the exact first legacy
+            // snapshot once, before replacing it, so a device can be rolled back.
+            struct stat existing = target_stat;
+            if (!(rms_cache_on && target_status == 1 && known_modern)) {
+                int exist_rc = (rms_cache_on && target_status == 1) ? 0 : traced_stat(path.c_str(), &existing);
+                if (exist_rc == 0) {
+                    if (!S_ISREG(existing.st_mode)) { throw_new("javax/microedition/rms/RecordStoreException", "RMS target is not a file"); return; }
+                    std::ifstream original;
+                {CityRmsPhase phase(rms_trace,"open_stream");original.open(path, std::ios::binary);const int e=errno;phase.end(original?0:-1,original?0:e);errno=e;}
+                CityRmsCloseProbe close_original(rms_trace,original);
+                    if (!original) { throw_new("javax/microedition/rms/RecordStoreException", "cannot inspect RMS format"); return; }
+                    unsigned char header[4] = {};
+                    {CityRmsPhase phase(rms_trace,"read",4);original.read(reinterpret_cast<char*>(header), 4);const int e=errno;phase.end(original.bad()?-1:0,original.bad()?e:0,original.gcount());errno=e;}
+                    bool modern = original.gcount() == 4 && header[0] == 0xd2 && header[1] == 0x4d && header[2] == 0x53 && header[3] == 0x32;
+                    if (original.bad()) { throw_new("javax/microedition/rms/RecordStoreException", "cannot read RMS format"); return; }
+                    if (modern) {
+                        known_modern = true;
+                    } else {
+                        std::string backup = path + ".v72.bak";
+                        struct stat saved;
+                        if (traced_stat(backup.c_str(), &saved) == 0) {
+                            if (!S_ISREG(saved.st_mode)) { throw_new("javax/microedition/rms/RecordStoreException", "legacy RMS backup is not a file"); return; }
+                        } else if (errno != ENOENT) {
+                            throw_new("javax/microedition/rms/RecordStoreException", "cannot inspect legacy RMS backup"); return;
+                        } else {
+                            std::string backup_tmp = backup + ".tmp";
+                            FILE* backup_out = traced_open(backup_tmp.c_str(), "wb");
+                            if (!backup_out) { throw_new("javax/microedition/rms/RecordStoreException", "cannot create legacy RMS backup"); return; }
+                            original.clear(); original.seekg(0);
+                            char block[4096];
+                            bool backup_failed = !original;
+                            while (!backup_failed && original) {
+                                {CityRmsPhase phase(rms_trace,"read",sizeof(block));original.read(block, sizeof(block));const int e=errno;phase.end(original.bad()?-1:0,original.bad()?e:0,original.gcount());errno=e;}
+                                std::streamsize got = original.gcount();
+                                if (got > 0 && traced_write(block, 1, (size_t)got, backup_out) != (size_t)got) backup_failed = true;
+                            }
+                            if (!original.eof() || original.bad()) backup_failed = true;
+                            if (traced_flush(backup_out) != 0) backup_failed = true;
+                            if (traced_close(backup_out) != 0) backup_failed = true;
+                            if (!backup_failed) {
+                                // Never replace an existing rollback backup.
+                                if (traced_stat(backup.c_str(), &saved) == 0) {
+                                    if (!S_ISREG(saved.st_mode)) backup_failed = true;
+                                    traced_remove(backup_tmp.c_str());
+                                }
+                                else if (errno != ENOENT || traced_rename(backup_tmp.c_str(), backup.c_str()) != 0) backup_failed = true;
+                            }
+                            if (backup_failed) {
+                                traced_remove(backup_tmp.c_str());
+                                throw_new("javax/microedition/rms/RecordStoreException", "cannot preserve legacy RMS backup"); return;
+                            }
+                            log_line("RMS legacy backup " + backup);
+                        }
+                    }
+                } else if (errno != ENOENT) {
+                    throw_new("javax/microedition/rms/RecordStoreException", "cannot inspect RMS target"); return;
+                }
             }
             std::string temporary = path + ".tmp";
             FILE* out = traced_open(temporary.c_str(), "wb");
+            if (!out && rms_cache_on && errno == ENOENT) {
+                j2me_rms_fast_cache::g_verified_suite_dir.clear();
+                if (!ensure_all_rms_dirs()) return;
+                out = traced_open(temporary.c_str(), "wb");
+            }
             if (!out) {
                 throw_new(errno == ENOSPC ? "javax/microedition/rms/RecordStoreFullException" : "javax/microedition/rms/RecordStoreException", "cannot open RMS temporary file"); return;
             }
-            size_t length = VMS_HEAP(g_heap)[arr].elems.size();
             bool failed = length && traced_write(VMS_HEAP(g_heap)[arr].elems.read_bytes(), 1, length, out) != length;
             int failure_errno = failed ? errno : 0;
             if (traced_flush(out) != 0) { failed = true; failure_errno = errno; }
             if (traced_close(out) != 0) { failed = true; failure_errno = errno; }
-            if (!failed && traced_rename(temporary.c_str(), path.c_str()) != 0) {
-                failure_errno = errno;
+#ifdef J2ME_HOST_VITA
+            const bool vita_direct_swap = rms_cache_on && target_status == 1;
+#else
+            const bool vita_direct_swap = false;
+#endif
+            if (!failed && (vita_direct_swap || traced_rename(temporary.c_str(), path.c_str()) != 0)) {
+                failure_errno = vita_direct_swap ? EEXIST : errno;
                 failed = true;
-                if (failure_errno == EEXIST && traced_stat(path.c_str(), &existing) == 0 && S_ISREG(existing.st_mode)) {
+                if (failure_errno == EEXIST && (vita_direct_swap || (traced_stat(path.c_str(), &existing) == 0 && S_ISREG(existing.st_mode)))) {
                     // Keep the only old copy until the new complete file is in place.
                     struct stat prior = {};
                     int prior_status = traced_stat(previous.c_str(), &prior);
@@ -1458,11 +2051,40 @@ static void call_native(Method* m, Frame& fr) { P61_SCOPE(2, m);
                 }
             }
             if (failed) {
+                if (rms_cache_on) j2me_rms_fast_cache::g_entries.erase(path);
                 traced_remove(temporary.c_str());
                 throw_new(failure_errno == ENOSPC ? "javax/microedition/rms/RecordStoreFullException" : "javax/microedition/rms/RecordStoreException", "cannot commit RMS snapshot"); return;
             }
+            if (rms_cache_on) {
+                const uint8_t* raw = reinterpret_cast<const uint8_t*>(VMS_HEAP(g_heap)[arr].elems.read_bytes());
+                const bool modern_now = j2me_rms_fast_cache::is_rms2_magic(raw, length);
+                if (length <= 262144u) {
+                    auto& e = j2me_rms_fast_cache::g_entries[path];
+                    e.modern = known_modern || modern_now;
+                    e.has_bytes = true;
+                    e.deleted = false;
+                    e.known_absent = false;
+#ifdef J2ME_HOST_VITA
+                    e.mtime_sec = -1;
+#else
+                    struct stat post_st = {};
+                    e.mtime_sec = (stat(path.c_str(), &post_st) == 0) ? int64_t(post_st.st_mtime) : -1;
+#endif
+                    e.bytes.assign(raw, raw + length);
+                } else {
+                    j2me_rms_fast_cache::g_entries.erase(path);
+                }
+            }
             log_line("RMS save " + path + " bytes=" + std::to_string(length));
         } else if (name == "deleteStore") {
+            if (rms_cache_on) {
+                auto& e = j2me_rms_fast_cache::g_entries[path];
+                e.deleted = true;
+                e.known_absent = false;
+                e.has_bytes = false;
+                e.mtime_sec = -1;
+                e.bytes.clear();
+            }
             // Even a reset of a not-yet-imported store must block a subsequent
             // legacy import in this launch. Preserve the public NotFound result.
             const bool missing = target_status == 0;

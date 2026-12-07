@@ -1,4 +1,5 @@
 #pragma once
+#include "m3g_float_rounding.h"
 #include "vm_rs_fallback.h"
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Arithmetic translated from the bundled FreeJ2ME Graphics3D/Graphics3DPipelines.
@@ -17,9 +18,36 @@
  VMS_RS_ACCESSOR(g_m3g_texture238_mips, uint64_t) VMS_RS_ACCESSOR(g_m3g_texture238_declined, uint64_t)
 namespace m3g_texture238 {
 // Force binary32 rounding, including on an FMA-capable AArch64 compiler.
-static float mul(float a,float b){volatile float v=a*b;return v;}
-static float add(float a,float b){volatile float v=a+b;return v;}
-static float sub(float a,float b){volatile float v=a-b;return v;}
+template <bool Plain>
+static inline float mul_t(float a,float b){
+    if constexpr(Plain)return a*b;
+    volatile float v=a*b;return v;
+}
+template <bool Plain>
+static inline float add_t(float a,float b){
+    if constexpr(Plain)return a+b;
+    volatile float v=a+b;return v;
+}
+template <bool Plain>
+static inline float sub_t(float a,float b){
+    if constexpr(Plain)return a-b;
+    volatile float v=a-b;return v;
+}
+static float mul(float a,float b){
+    // R72: switchable so both strategies can be compared in one binary.
+    if(m3g_float_rounding::plain)return a*b;
+    volatile float v=a*b;return v;
+}
+static float add(float a,float b){
+    // R72: switchable so both strategies can be compared in one binary.
+    if(m3g_float_rounding::plain)return a+b;
+    volatile float v=a+b;return v;
+}
+static float sub(float a,float b){
+    // R72: switchable so both strategies can be compared in one binary.
+    if(m3g_float_rounding::plain)return a-b;
+    volatile float v=a-b;return v;
+}
 static int32_t sar(uint32_t x,unsigned n){n&=31;if(!n)return int_bits(x);return int_bits((x>>n)|((x&0x80000000u)?(~0u<<(32-n)):0u));}
 static bool bounded(float x){return std::isfinite(x)&&x>-8000000.0f&&x<8000000.0f;}
 static Value* stat(int cid,int key,const char* name,const char* desc){
@@ -53,20 +81,30 @@ static int wrap(int32_t c,int size,int k){
     // The former signed Barrett reduction failed at negative multiples.
     int v=c%size;return v<0?v+size:v;
 }
-static uint32_t sample(const Unit& u){
+template <bool Plain>
+static inline uint32_t sample_raw(const Unit& u,const ArrayStorage* image,const int32_t* raw_p,int w,int h,float fs,float ft){
     int32_t sx,sy;int fx=0,fy=0;
-    if(u.linear){sx=int_bits(uint32_t(int32_t(mul(u.s,256.0f)))-128u);sy=int_bits(uint32_t(int32_t(mul(u.t,256.0f)))-128u);fx=uint32_t(sx)&255;fy=uint32_t(sy)&255;sx=sar(uint32_t(sx),8);sy=sar(uint32_t(sy),8);}
-    else{sx=int32_t(add(u.s,32768.0f))-32768;sy=int32_t(add(u.t,32768.0f))-32768;}
-    const int x0=wrap(sx,u.w,u.wrapper),y0=wrap(sy,u.h,u.wrapper);
-    const int32_t* raw_p = u.pixels ? u.pixels->int_data() : nullptr;
-    auto pix=[&](int x,int y){return raw_p ? uint32_t(raw_p[size_t(y)*u.w+x]) : uint32_t(u.pixels->get(size_t(y)*u.w+x).i);};
+    if(u.linear){sx=int_bits(uint32_t(int32_t(mul_t<Plain>(fs,256.0f)))-128u);sy=int_bits(uint32_t(int32_t(mul_t<Plain>(ft,256.0f)))-128u);fx=uint32_t(sx)&255;fy=uint32_t(sy)&255;sx=sar(uint32_t(sx),8);sy=sar(uint32_t(sy),8);}
+    else{sx=int32_t(add_t<Plain>(fs,32768.0f))-32768;sy=int32_t(add_t<Plain>(ft,32768.0f))-32768;}
+    const int x0=wrap(sx,w,u.wrapper),y0=wrap(sy,h,u.wrapper);
+    auto pix=[&](int x,int y){return raw_p ? uint32_t(raw_p[size_t(y)*w+x]) : uint32_t(image->get(size_t(y)*w+x).i);};
     const uint32_t a=pix(x0,y0);if(!u.linear)return a;
-    const int x1=x0+1<u.w?x0+1:(u.rs?0:x0),y1=y0+1<u.h?y0+1:(u.rt?0:y0);
+    const int x1=x0+1<w?x0+1:(u.rs?0:x0),y1=y0+1<h?y0+1:(u.rt?0:y0);
     const uint32_t b=pix(x1,y0),c=pix(x0,y1),d=pix(x1,y1);
     const uint32_t mask=0x00ff00ffu,ix=256-fx,iy=256-fy;
     const uint32_t rb0=(((a&mask)*ix+(b&mask)*fx)>>8)&mask,ag0=((((a>>8)&mask)*ix+((b>>8)&mask)*fx)>>8)&mask;
     const uint32_t rb1=(((c&mask)*ix+(d&mask)*fx)>>8)&mask,ag1=((((c>>8)&mask)*ix+((d>>8)&mask)*fx)>>8)&mask;
     return (((ag0*iy+ag1*fy)>>8)&mask)<<8 | (((rb0*iy+rb1*fy)>>8)&mask);
+}
+static inline uint32_t sample_nearest_int(const Unit& u,const ArrayStorage* image,const int32_t* raw_p,int w,int h,int32_t sx,int32_t sy){
+    const int x0=wrap(sx,w,u.wrapper),y0=wrap(sy,h,u.wrapper);
+    return raw_p ? uint32_t(raw_p[size_t(y0)*w+x0]) : uint32_t(image->get(size_t(y0)*w+x0).i);
+}
+static uint32_t sample(const Unit& u){
+    const ArrayStorage* image = u.pixels;
+    const int32_t* raw_p = image ? image->int_data() : nullptr;
+    if(m3g_float_rounding::plain)return sample_raw<true>(u,image,raw_p,u.w,u.h,u.s,u.t);
+    return sample_raw<false>(u,image,raw_p,u.w,u.h,u.s,u.t);
 }
 static uint32_t blend(uint32_t bg,uint32_t fg,const Unit& u){
     const uint32_t m=0x00ff00ffu;const int ba=bg>>24,fa=fg>>24;
@@ -91,9 +129,17 @@ static uint32_t blend(uint32_t bg,uint32_t fg,const Unit& u){
         f=(bg>>8)&m;t=(fg>>8)&m;uint32_t ag=(f+(uint32_t(sar((t-f)*uint32_t(fa),8))&m))&m;
         return (bg&0xff000000u)|((rb|(ag<<8))&0xffffffu);
     }
-    uint32_t out=u.blend==9?uint32_t((ba*fa+ba)>>8)<<24:bg&0xff000000u;
-    for(unsigned sh:{16u,8u,0u}){int v=int((bg>>sh)&255)*int((fg>>sh)&255);if(u.blend==9)v+=128;out|=uint32_t(v>>8)<<sh;}
-    return out;
+    if(u.blend==9){
+        const uint32_t a=uint32_t((ba*fa+ba)>>8)<<24;
+        const uint32_t r=uint32_t((int((bg>>16)&255)*int((fg>>16)&255)+128)>>8)<<16;
+        const uint32_t g=uint32_t((int((bg>>8)&255)*int((fg>>8)&255)+128)>>8)<<8;
+        const uint32_t b=uint32_t((int(bg&255)*int(fg&255)+128)>>8);
+        return a|r|g|b;
+    }
+    const uint32_t r=uint32_t((int((bg>>16)&255)*int((fg>>16)&255))>>8)<<16;
+    const uint32_t g=uint32_t((int((bg>>8)&255)*int((fg>>8)&255))>>8)<<8;
+    const uint32_t b=uint32_t((int(bg&255)*int(fg&255))>>8);
+    return (bg&0xff000000u)|r|g|b;
 }
 static bool prepare(int cid,float inv,int x,int y,int count,Unit (&u)[4],ArrayStorage*& cs,ArrayStorage*& ct,Value*& paint){
     if(count<1||count>4||!std::isfinite(inv))return false;

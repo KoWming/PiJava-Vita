@@ -1,21 +1,24 @@
-# Pi Java Emulator / Pi Java模拟器
+# Pi Java Vita — PlayStation Vita J2ME / MIDP Emulator
 
-<img src="assets/icon.png" width="128" alt="Pi Java logo">
+<img src="assets/icon.png" width="120" alt="Pi Java logo">
 
-An experimental J2ME / MIDP emulator for Nintendo Switch homebrew, written in C++17 with a bundled Java library.
+Native PlayStation Vita port of the **Pi Java** J2ME / MIDP emulator, written in C++17 with a bundled 293-class Java runtime library (including JSR-184 M3G and MascotCapsule Micro3D v3).
 
-[中文](README.md) · [Download NRO / NSP](https://github.com/incuryou/PiJava/releases/latest) · [Build](docs/BUILDING.md) · [Roadmap](docs/ROADMAP.md)
+- **Upstream Repository**: [https://github.com/incuryou/PiJava](https://github.com/incuryou/PiJava) (by **乔治的蛋**)
+- **AI-Assisted Port Notice**: The PlayStation Vita platform port, three-core Cortex-A9 SMP + ARMv7 NEON 3D software rasterizer optimizations, CI workflows, and porting/runtime documentation were developed with AI assistance.
+- **No Bundled Game ROMs / JARs**: Neither this repository nor the automated GitHub Release `.vpk` packages contain any commercial or copyrighted J2ME game files (`.jar` / `.jad`). Copy your legally obtained games to `ux0:data/PiJava/games/`.
 
-The current release is **KeyUI6 / GPUF5 / Save1**. Its internal build identifier remains `0.2.114-keyui5-gpuf5-save1`, with NACP version `0.2.114-k5-sv1`. KeyUI6 identifies the later layout revision; binary identifiers have not been relabeled.
+See [README.md](README.md) (Chinese) for real UI screenshots, controls, directory structure, and installation instructions, and [PORTLOG.md](PORTLOG.md) for the PS Vita porting changelog.
 
-Changes include a centered mapping editor with the phone reference image removed, five GPU filters (Bilinear, Scale2x, LCD, CRT, ScanlinesDX), automatic CPU/GPU presentation routing, cross-chapter RMS save transfer with target backups, and the new shared NRO/NSP logo.
+## Quick Build (PS Vita)
 
-The Switch host uses a **three-CPU-core division of work plus GPU presentation/filtering**. The supplied NSP defaults its main thread to CPU 0; two workers are pinned to CPU 1 and CPU 2, with asynchronous logging also using CPU 2. NRO main-thread affinity depends on its loader. Java execution remains cooperatively scheduled in one host executor; this is not three parallel Java interpreters. Filter-off presentation uses the CPU, and GPU filters do not establish full GPU-accelerated 3D game support.
+```sh
+export VITASDK=/usr/local/vitasdk
+python3 -B tools/build.py --vita --vita-preflight
+python3 -B tools/build.py --vita --frozen-java
+python3 -B tools/vita_verify.py build/PiJava-Vita-v0.85.vpk --title-id PJAV00001
+```
 
-Future work focuses on M3G/Mascot Capsule compatibility, a dedicated GPU 3D backend evaluation, cross-core task coordination, synchronization, load balancing, frame-time stability, memory usage, audio and recovery. These are plans rather than completed features.
+## License
 
-Download the supplied NRO and standalone NSP from Releases. No games, user saves, keys or SDK are included. The upload preserves the supplied binary bytes; device installation and full-game acceptance have not been newly performed. The source was compared to NRO resources, while NSP hashes/container/content IDs were checked separately from its supplied strict-validation report.
-
-Production source, build inputs and required resources are included; test classes, reports, logs, screenshots, sample games and private CI are omitted. `romfs/classes/` contains the runtime Java API. Build on Linux with `python3 -B tools/build.py --frozen-java`, or add `--switch` with a configured devkitPro toolchain. See [build details](docs/BUILDING.md).
-
-Project-owned code uses GPL-3.0-or-later. Third-party licenses remain applicable; see [THIRD_PARTY.md](THIRD_PARTY.md) and [dependency sources](docs/DEPENDENCY-SOURCES.md). No affiliation with Nintendo or Nokia is implied.
+Project-owned code is licensed under [**GPL-3.0-or-later**](LICENSE). Third-party sources, fonts, and runtime libraries retain their original licenses; see [NOTICE.md](NOTICE.md) and [THIRD_PARTY.md](THIRD_PARTY.md).

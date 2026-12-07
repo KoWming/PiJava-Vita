@@ -1,70 +1,193 @@
-# Pi Java模拟器
+# Pi Java Vita — PlayStation Vita J2ME / MIDP 模拟器
 
-<img src="assets/icon.png" width="128" alt="Pi Java模拟器图标">
+<p align="center">
+  <img src="assets/icon.png" width="120" alt="Pi Java Vita 图标">
+</p>
 
-**面向 Nintendo Switch 自制软件环境的 J2ME / MIDP 模拟器。**
+<p align="center">
+  <strong>面向 PlayStation Vita 自制软件环境的原生 C++17 J2ME / MIDP 手机游戏模拟器</strong><br>
+  移植自上游项目 <a href="https://github.com/incuryou/PiJava">incuryou/PiJava</a> · 由 <strong>AI 辅助完成移植与运行说明编写</strong>
+</p>
 
-[下载 NRO / NSP](https://github.com/incuryou/PiJava/releases/latest) · [English](README.en.md) · [构建](docs/BUILDING.md) · [使用](docs/USAGE.md) · [架构与路线](docs/ROADMAP.md) · [许可](THIRD_PARTY.md)
+---
 
-当前发布：**KeyUI6 / GPUF5 / Save1**。程序内部构建标识沿用 `0.2.114-keyui5-gpuf5-save1`，NACP 短版本为 `0.2.114-k5-sv1`；KeyUI6 表示映射界面的后续布局修订。仓库地址保留 `incuryou/PiJava`，项目展示名称为 **Pi Java模拟器**。
+> [!IMPORTANT]
+> **版权与无游戏资源声明**
+> - **上游项目仓库**：[https://github.com/incuryou/PiJava](https://github.com/incuryou/PiJava)（原作者：B 站 UP 主 **乔治的蛋**）。
+> - **AI 辅助移植说明**：本项目的 PlayStation Vita 原生平台移植适配（包括三核 Cortex-A9 SMP 调度、ARMv7 NEON 软件 3D 光栅加速、异步图标与异步合并式 RMS 持久化、自适应显示缩放及 PS Vita 实体按键图标适配）、自动化测试工作流以及本移植运行说明文档，均**由 AI 辅助完成移植与编写**。
+> - **不包含游戏资源本体**：**本代码仓库以及 GitHub Actions 自动构建发布的 `.vpk` 安装包内均不包含任何商业或受版权保护的游戏资源本体（`.jar` / `.jad`）**；文档截图仅作界面与运行效果演示。请自行准备您合法享有使用权的 J2ME 游戏文件。
 
-项目以 C++17 实现 VM 和宿主功能，附带 Java 类库与所需字体、皮肤及着色器资源。Switch 是主要平台，Linux 桌面入口用于无窗口开发诊断。兼容性仍需逐游戏验证，能启动不等于全部关卡、音频与存档都通过。
+---
 
-## 本次新增与调整
+## 真实 UI 与游戏运行截图
 
-- **KeyUI6 映射界面**：删除手机参考图片及其加载/高亮代码，将手机键网格、Pro 手柄预览和映射槽居中排列；保留实时映射预览、长按循环、未绑定留空和现有按键操作。
-- **GPUF5 五种 GPU 滤镜**：双线性、Scale2x、LCD、CRT、ScanlinesDX 自动选择 GPU；关闭滤镜时使用 CPU 呈现。包含显示槽、fence、缓存失效与可恢复的 CPU 后备路径。
-- **Save1 跨章节存档继承**：在游戏列表选中下一章，按 Y 选择上一章，将游戏内 RMS 存档显式复制到目标，并备份目标旧目录；不修改来源，不自动转换游戏私有存档格式，不跨 JAR 继承即时存档。
-- **统一应用图标**：NRO 与 NSP 均使用新的 Pi Java 图标。
+以下均为 PS Vita 原生分辨率（`960×544`）下的模拟器真实前端 UI 与 3D 游戏运行画面：
 
-## 三 CPU 核心与 GPU 分工
+| 主游戏库（九行列表、真实图标与快捷设置） | 3D 游戏运行画面（手柄米白遮罩与帧率显示） |
+| :---: | :---: |
+| ![主游戏库界面](docs/screenshots/01-game-library.png) | ![3D 游戏运行画面](docs/screenshots/04-ingame-3d.png) |
+| **更多设置（显示缩放与每游戏画布尺寸预设）** | **中文拼音首字母 `A-Z / #` 快速定位浮层** |
+| ![更多设置面板](docs/screenshots/02-more-settings.png) | ![按首字母定位浮层](docs/screenshots/03-pinyin-index.png) |
+| **游戏内即时存档与退出菜单** | **19 键手机键盘与 PS Vita 按键映射编辑器** |
+| ![即时存档与退出菜单](docs/screenshots/05-save-menu.png) | ![按键映射编辑器](docs/screenshots/06-keymap-editor.png) |
 
-当前 Switch 后端采用**三个 CPU 核心参与的宿主分工，并调用 GPU 执行显示滤镜与呈现**。已发布 NSP 的主线程默认运行于 CPU 0；两个工作线程分别绑定 CPU 1、CPU 2，承担音频、GC 跟踪和部分 CPU 像素准备等任务，异步日志线程复用 CPU 2。NRO 的主线程亲和性还取决于 hbloader 启动环境。
+---
 
-这里的三核分工不等于三个 Java 执行器并行运行游戏，也不表示三个核心始终满载。GPU 路径通过 deko3d 执行上述五种显示滤镜；原画、菜单及部分合成仍有 CPU 工作。当前不能把 GPU 滤镜等同于完整的 3D 游戏硬件加速。
+## 核心特性
 
-## 主要功能
+- **原汁原味高保真 UI 与 PS Vita 按键图标精灵**
+  - 完整继承上游 `1280×720` 白红视觉体系并等比适配至 PS Vita `960×540`（上下各留 2 px 安全边），内嵌 15 枚抗锯齿 PS Vita 按键图标精灵（`× / ○ / □ / △`、`L / R`、`START / SELECT`、双摇杆、十字键与背触四象限）。
+  - 内置 **6 款手机/手柄遮罩皮肤**（含无边框模式）与 **6 种画面滤镜**（`原画`、`Bilinear`、`Scale2x`、`LCD`、`CRT`、`ScanlinesDX`）。
+- **自适应显示缩放与多分辨率画布支持**
+  - **显示缩放**（`更多设置 → 显示缩放`，默认 **`等比适应居中`**）：支持在 `等比适应居中`（保持原始宽高比最大化居中显示、零拉伸零裁切，完美适配 `208×208` / `176×208` / `128×160` 等非 `3:4` 游戏）、`拉伸铺满`、`整数倍居中` 三档间实时切换。
+  - **每游戏画布尺寸预设**：无需连接电脑手写配置文件，直接在 `更多设置 → 画布尺寸` 一键切换 `自动 / 240x320 / 208x208 / 176x208 / 176x220 / 128x160 / 128x128 / 320x240 / 360x360`，并支持自动识别文件名中的 `(208x208)` 等显式分辨率标签。
+- **PS Vita 三核 Cortex-A9 SMP + ARMv7 NEON 深度性能优化**
+  - **软件 3D 加速（JSR-184 M3G & MascotCapsule Micro3D v3）**：内置完整 293 个引导类库，采用 `QueueBatch` 渲染队列整帧三核 8 行条带并行光栅化、ARMv7 NEON 4 像素透视/光照内核、512 槽局部 AABB 8 角点视锥预裁剪、零堆分配原生 `Object3D.animate` / `Group.pick` 及三核 NEON 目标缓冲桥接。
+  - **三核并行垃圾回收（`P7GC`）**：三核并行标记与确定性三核并行槽位清扫，配合小对象字段与 `<=256 B` 短命数组缓冲跨 GC 保容复用，显著压缩 3D 游戏 GC 停顿。
+  - **独立线程音频与异步 I/O 消峰**：独立 `PiJavaAudioOut` 线程负责 WAV / MIDI 分段软合成输出；后台 `PiJavaIconWorker` 异步解析并持久化 `icons.cache`（整页合并呈现、热翻页零阻塞）；后台 `PiJavaRmsWorker` 自动去重合并 `ux0:` RMS 存档写入，消除存储卡同步写盘造成的长帧卡顿。
+- **即时存档、跨章节继承与纯应用内检索**
+  - 支持带 SHA-256 完整性校验的 **`J2S5` 即时存档**（游戏库按 `□` 直接恢复进度）、**跨章节游戏 RMS 存档继承**（按 `△`）与每游戏独立三槽按键映射。
+  - 纯应用内渲染中文拼音首字母 **`A-Z / #` 快速定位** 与 **游戏收藏夹**，不依赖系统原生输入法对话框，兼顾稳定性与千款游戏库秒级检索。
 
-- 从 `SD:/switch/j2me/games/` 载入你有权使用的 JAR。
-- MIDlet 生命周期、Canvas / GameCanvas、2D 图像与文字绘制；部分厂商扩展和 3D API 实现。
-- 每游戏按键映射、三款 Pro 手柄遮罩、既有手机风格遮罩及无边框显示。
-- 游戏内 RMS、J2S5 即时存档，以及跨章节 RMS 继承。
-- MIDI / WAV 与基于 FFmpeg 的压缩音频解码。
-- Native / 30 / 60 速度目标、采样 FPS 和显示滤镜；选择 60 不保证所有游戏产生 60 次独立逻辑更新。
+---
 
-## 下载与使用
+## 安装与运行说明
 
-请在 [Releases](https://github.com/incuryou/PiJava/releases/latest) 下载最新 `.nro` 或 `.nsp`，按自己的自制软件运行环境使用。二者是本次提交的现成构建，未在公开整理时重编译；NSP 为独立应用包。游戏、用户 RMS、即时存档、密钥及 SDK 均不随仓库或 Release 分发。
+### 1. 安装 VPK 与数据目录配置
 
-本版交付报告记录了构建、针对性检查及 20 款游戏的短时抽样；这不代表全部游戏、完整关卡或设备性能验收。公开发布时核对了输入哈希、NRO 内嵌资源与源码一致性，以及 NSP 容器和内容 ID；没有新增实体 Switch 安装启动验收。更多使用和备份事项见[使用说明](docs/USAGE.md)。
+1. 在已解锁支持自制软件的 PS Vita 上，前往本仓库 GitHub [**Releases**](https://github.com/KoWming/PiJava-Vita/releases) 页面下载最新发布的 `PiJava-Vita-v*.vpk` 安装包（覆盖升级旧版本前，建议先备份 `ux0:data/PiJava/`）。
+2. 使用 **VitaShell** 安装 `.vpk` 文件。
+3. **配置 `data` 数据目录**：
+   - **data 下载链接**：[https://pan.quark.cn/s/3c579897179c?pwd=c213](https://pan.quark.cn/s/3c579897179c?pwd=c213)（提取码：`c213`）
+   - 下载后将 **`data.zip`** 数据文件解压至 **`ux0:`** 下覆盖 **`/data`** 目录即可。
+   - 如需自行添加其他合法享有使用权的 J2ME 游戏 `.jar` 文件（及可选同名 `.jad`），将其放入 `ux0:data/PiJava/games/` 目录即可。
+4. 从 LiveArea 气泡启动 **Pi Java Vita**（Title ID：`PJAV00001`），启动应用（或从游戏退回主列表）时会自动扫描 `ux0:data/PiJava/games/` 目录。
 
-## 从源码构建
+### 2. PS Vita 运行时数据目录结构
 
-准备 GCC / JDK 或 devkitPro Switch 工具链后，在仓库根目录运行：
-
-```sh
-# Linux 无窗口程序；保留所附 API 字节码
-python3 -B tools/build.py --frozen-java
-
-# Switch NRO
-DEVKITPRO=/opt/devkitpro python3 -B tools/build.py --switch --frozen-java
+```text
+ux0:data/PiJava/
+├── games/          # 用户自行放入的 J2ME 游戏 (.jar / 同名 .jad / 自动生成的 .screen)
+├── rms/            # 按游戏 SHA-256 身份隔离的手机游戏内存档 (RecordStore) 与备份
+├── state/          # J2S5 即时存档快照 (.sav)
+├── favorites.cfg   # 收藏游戏列表
+├── icons.cache     # 游戏库 40×40 图标与无图标负项持久化二进制缓存
+├── playtime.cfg    # 累计游玩时长与最近游玩时间戳记录
+├── menu.cfg        # 遮罩、滤镜、显示缩放、帧数开关与列表排序配置
+├── speed.cfg       # 按游戏保存的目标帧率档位 (原生 / 30 / 60)
+├── keymap.cfg      # 全局与单游戏独立三槽按键映射配置
+└── logs/           # 运行诊断日志 (j2me-vm.log)
 ```
 
-需要重编 Java 类库时可去掉 `--frozen-java`。着色器从 `shaders/` 离线编译；构建所需完整依赖见[构建文档](docs/BUILDING.md)。
+### 3. PS Vita 按键与触屏操作说明
 
-公开树仅包含生产源码、构建工具、必需资源、许可证和说明；测试类、测试报告、运行日志、测试截图、样例游戏与私有 CI 未上传。`romfs/classes/` 是运行时 Java 类库，不是游戏测试类。
+#### 游戏库主界面操作
 
-## 后续计划
+| PS Vita 输入 | 功能说明 |
+| :--- | :--- |
+| **十字键 / 左摇杆** | 上下选择游戏；左右切换「游戏列表」与「右侧快捷设置栏」焦点 |
+| **L / R 肩键** | 按 9 行整页快速上翻页 / 下翻页（支持长按连翻） |
+| **×（交叉键）** | 冷启动当前选中的游戏；在右侧设置栏中确认切换当前选项 |
+| **□（方块键）** | 直接读取并继续当前选中游戏的 `J2S5` 即时存档 |
+| **△（三角键）** | 打开跨章节 RMS 存档继承面板 |
+| **右摇杆** | **上**：打开 `A-Z / #` 首字母定位 · **下**：收藏/取消收藏 · **左**：收藏列表 · **右**：全部游戏 |
+| **○（圆圈键）** | 在首字母筛选生效时一键清除筛选返回全部游戏；在弹窗中返回/取消 |
+| **前触摸屏** | 直接点击顶部胶囊按钮（`按首字母定位`、`收藏游戏`、`＋ 更多设置`）、列表项与底部按钮，支持上下滑动列表 |
+| **START + SELECT** | 安全刷盘并退出模拟器应用 |
 
-1. 完善 M3G、Mascot Capsule 等 3D 支持，逐步补齐 API、渲染正确性与真实游戏兼容性，并评估专门的 GPU 3D 后端。
-2. 优化核心之间的线程与任务协调、同步等待和负载分配，减少主线程、音频、GC、像素准备及 GPU 提交之间的争用。
-3. 改善负载峰值、帧时间稳定性、缓存与内存使用，以真实设备、同场景对比验证收益。
-4. 持续改善音频、存档恢复与异常处理，提升游戏兼容性。
+#### 游戏运行中默认按键映射
 
-这些是后续开发方向，不是当前版本已全部完成的功能。详见[架构与路线](docs/ROADMAP.md)。
+> 可在游戏运行中随时按 **`START`** 呼出「存档与退出 / 修改按键映射」双页菜单，为全局或当前游戏自定义任意 19 个手机按键的三槽绑定，按 `SELECT` 保存映射。
 
-## 许可证与贡献
+| PS Vita 输入 | 默认对应手机按键 |
+| :--- | :--- |
+| **左摇杆** | 手机导航方向键（`UP / DOWN / LEFT / RIGHT` 动作键） |
+| **十字键 / 右摇杆** | 数字方向键 `2`（上）/ `8`（下）/ `4`（左）/ `6`（右） |
+| **×（交叉键）** | 确认键 / `FIRE` |
+| **□（方块键）** | 左软键（`Left Softkey`） |
+| **○（圆圈键）** | 右软键（`Right Softkey`） |
+| **△（三角键）** | 数字键 `5` |
+| **L / R 肩键** | 数字键 `1` / 数字键 `3` |
+| **SELECT** | `*` 键 |
+| **START** | 打开模拟器「存档与退出 / 修改按键映射」菜单 |
+| **前触摸屏** | 点击/拖动屏幕中央游戏画面触发触屏手机事件；点击两侧皮肤虚拟按键触发对应手机按键 |
+| **后触摸板四角** | 左上=`7`、右上=`9`、左下=`#`、右下=`0`（为防双手握持误触默认关闭，可在自定义映射中绑定或在 `ux0:data/PiJava/` 创建空文件 `rear-touch.enable` 开启） |
 
-项目自有代码采用 **GPL-3.0-or-later**；第三方代码、字体及素材保留各自原许可与来源说明，见 [LICENSE](LICENSE)、[NOTICE.md](NOTICE.md) 和 [THIRD_PARTY.md](THIRD_PARTY.md)。发布所用编解码库的源码、补丁和构建配方入口见 [docs/DEPENDENCY-SOURCES.md](docs/DEPENDENCY-SOURCES.md)。
+---
 
-欢迎提交可复现的问题与补丁，参见 [CONTRIBUTING.md](CONTRIBUTING.md)。本项目与 Nintendo、Nokia 等厂商无隶属或背书关系。
+## 仓库目录结构
+
+```text
+.
+├── .github/workflows/   # GitHub Actions 自动构建发布 VPK 与宿主回归测试工作流
+├── assets/              # 应用图标、手机/手柄皮肤源资源与 PS Vita LiveArea 气泡素材
+├── docs/screenshots/    # 模拟器前端界面与游戏运行真实 UI 截图 (960×544)
+├── java/                # 内置开源 J2ME / MIDP / Nokia UI / M3G / Micro3D v3 运行库源码
+├── licenses/            # 随包分发的各开源组件许可证文本与来源清单
+├── romfs/               # 打包进 VPK app0: 的引导类库 (293 classes)、开源字体与 6 款皮肤
+├── shaders/             # 上游 Switch 端离线滤镜着色器源码
+├── src/                 # C++17 核心虚拟机、M3G/Micro3D 原生加速引擎与 PS Vita 原生宿主 (src/vita/)
+├── third_party/         # Unifont、文泉驿点阵字体与 UI 开源字体来源及许可证
+├── tools/               # 跨平台构建 (build.py)、VPK 打包校验 (vita_pack.py / vita_verify.py) 与回归测试
+├── VERSION              # 当前发布版本号（更新提交或推送 v* Tag 自动触发构建发布对应版本 VPK）
+├── LICENSE              # 项目主许可证 (GPL-3.0-or-later)
+├── NOTICE.md            # 版权、商标与无商业游戏分发声明
+├── THIRD_PARTY.md       # 第三方代码、字体与美术资源逐项溯源表
+└── PORTLOG.md           # PS Vita 移植版本演进记录
+```
+
+---
+
+## 从源码构建与自动化发布
+
+### 1. 本地编译 PS Vita VPK
+
+准备 Python 3.10+ 与已安装 `libvita2d` 的官方 [VitaSDK](https://vitasdk.org/) 工具链：
+
+```bash
+# 1. 安装 VitaSDK 与 libvita2d（如尚未安装）
+git clone https://github.com/vitasdk/vdpm /tmp/vdpm
+VITASDK=/usr/local/vitasdk INSTALLDIR=/usr/local/vitasdk /tmp/vdpm/bootstrap-vitasdk.sh
+export VITASDK=/usr/local/vitasdk
+export PATH="$VITASDK/bin:$PATH"
+vdpm install libvita2d
+
+# 2. 工具链与生产资源预检
+python3 -B tools/build.py --vita --vita-preflight
+
+# 3. 编译并打包 VPK（默认读取根目录 VERSION 文件，生成 build/PiJava-Vita-v0.85.vpk）
+python3 -B tools/build.py --vita --frozen-java
+
+# 4. 也可以显式指定发布版本号构建（若重新编译 java/ 源码可去掉 --frozen-java，需安装 JDK 8+）
+python3 -B tools/build.py --vita --vita-release-version v0.85
+
+# 5. 校验生成的 VPK 包结构、ELF 段安全余量与许可证完整性
+python3 -B tools/vita_verify.py build/PiJava-Vita-v0.85.vpk --title-id PJAV00001
+```
+
+版本演进与历史优化明细请参阅根目录 [PORTLOG.md](PORTLOG.md)。
+
+### 2. GitHub Actions 自动构建与发布最新 VPK
+
+本仓库已配置 [`.github/workflows/vita-release.yml`](.github/workflows/vita-release.yml) 自动化发布流水线：
+
+- **自动触发方式（任选其一）**：
+  1. **版本文件更新提交**：修改根目录 [`VERSION`](VERSION) 文件中的版本号（例如由 `v0.85` 更新为 `v0.86`）并推送到 `main` 或 `master` 分支，工作流检测到该版本尚未发布 Release 时，会自动构建、校验并创建对应版本的最新 GitHub Release；
+  2. **推送 Git 版本标签**：直接推送 `v*` 标签（例如 `git tag v0.86 && git push --tags`），工作流自动以该标签版本号构建并发布 GitHub Release；
+  3. **手动触发**：在 GitHub Actions 页面选择 `Build and Release PS Vita VPK` 点击 `Run workflow`。
+- **带版本号的安装包命名与安全门禁**：
+  - 自动产出的安装包文件名固定包含发布版本号：**`PiJava-Vita-<版本号>.vpk`**（附带同名 `.vpk.sha256` 校验文件），同时自动将版本号同步写入 `sce_sys/param.sfo` 的 `APP_VER`。
+  - 工作流内置构建前与打包后双重审计：一旦仓库或 `.vpk` 内检出任何 `.jar` / `.jad` 游戏文件即刻阻断构建，确保公开仓库与发布产物纯净合规。
+
+---
+
+## 致谢与开源协议
+
+- **上游项目**：[incuryou/PiJava](https://github.com/incuryou/PiJava) —— 感谢原作者 **乔治的蛋** 开源 C++17 J2ME 虚拟机、UI 设计与渲染管线。
+- **相关开源致谢**：
+  - [TASEmulators/freej2me-plus](https://github.com/TASEmulators/freej2me-plus)（JSR-184 M3G Java 类库基础，GPL-3.0-or-later）
+  - [nikita36078/MascotME](https://github.com/nikita36078/MascotME)（MascotCapsule Micro3D v3 类库基础，MIT License）
+  - [KiddRwxSsj/j2vita](https://github.com/KiddRwxSsj/j2vita)（PS Vita 原生工程组织与 SELF/VPK 打包流程参考，未复制其代码或资源）
+  - [VitaSDK](https://vitasdk.org/) 与 `libvita2d` 社区维护者，以及 `stb_image`、`stb_truetype`、`zlib/puff`、`DejaVu Sans`、`Droid Sans Fallback`、`Unifont`、`文泉驿点阵宋体` 等开源项目贡献者。
+- **AI 辅助声明**：本 PS Vita 移植版代码适配、性能优化、CI 工作流与移植运行文档由 AI 辅助开发整理；模拟器无法保证所有商业 J2ME 游戏 100% 兼容或满帧运行，且暂不支持 MP3/AAC 等 FFmpeg 压缩音频解码（支持 MIDI / WAV）。
+- **开源许可证**：项目自有代码遵循 [**GPL-3.0-or-later**](LICENSE) 协议；各第三方源码、字体与资源保留其原始许可证与署名，详见 [NOTICE.md](NOTICE.md) 与 [THIRD_PARTY.md](THIRD_PARTY.md)。

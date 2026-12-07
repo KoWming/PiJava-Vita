@@ -54,6 +54,9 @@ static void p1_flush(const char* boundary){
     VMS_DIAG(g_p1).queued=0;
     if(VMS_DIAG(g_p1).caught_zero_pending){VMS_DIAG(g_p1).caught_zero_pending=false;p1_dump_caught_last("first_live_to_zero");}
     // Key lifecycle boundaries are durable; a crash can lose the current ring.
+#if defined(J2ME_HOST_VITA)
+    if(!g_vita_realtime.reference&&!std::strcmp(boundary,"window")){j2melog::request_flush();return;}
+#endif
     if(std::strcmp(boundary,"host_turn")&&std::strcmp(boundary,"present"))log_drain();
 }
 static void p1_snapshot(JavaThreadContext& t,const Frame& f,size_t count){
@@ -153,8 +156,19 @@ static void sched_core_report();
 static void snapshot_check_report();
 static void p23_report();
 static void p1_report(){
+#if defined(J2ME_HOST_VITA)
+    if(!g_vita_realtime.full)return;
+    const bool own_budget=!g_vita_diagnostic_budget.active;
+    if(own_budget)g_vita_diagnostic_budget.begin(paint_clock_us(),g_vita_realtime.reference);
+    struct ScopedBudget {bool owner;~ScopedBudget(){if(owner)g_vita_diagnostic_budget.finish(paint_clock_us());}} scoped{own_budget};
+    void (*const families[])()={s0_report,cont_report,native_roots_report,gc_safepoint_report,
+        sched_core_report,snapshot_check_report,p23_report,city_diag_report};
+    for(auto report:families){if(!vita_diagnostic_step())return;report();}
+    if(!vita_diagnostic_step())return;
+#else
     s0_report();cont_report();native_roots_report();gc_safepoint_report();sched_core_report();snapshot_check_report();p23_report();
     city_diag_report();
+#endif
     if(!VMS_DIAG(g_p1).enabled)return;
     p1_flush("window");
     char line[2048];std::snprintf(line,sizeof(line),"P1STAT schema=1 session=%llu launch=%llu mono_us=%lld events=%llu dropped=%llu event_cap=512 ring=64 caught_cap=32 caught_policy=rolling_last_n caught_dump_limit=2 tail_loss=possible request_id=%llu start_id=%llu completed_id=%llu presented_id=%llu presents=%llu duplicate_presents=%llu paint_count=%llu paint_sum_us=%llu paint_max_us=%llu paint_hist_upper_us=1000,2000,4000,8000,16000,32000,64000,128000,256000,512000,1024000,2048000,overflow paint_hist=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu scope=launch_cumulative logic_fps=unavailable frequency=query_only underrun=unknown serial_pending=%zu repaint=%d canvas=%s lifecycle=%d",

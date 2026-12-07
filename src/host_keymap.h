@@ -1,5 +1,6 @@
 #pragma once
 // Host configuration only: never part of VM serialization or JAR identity.
+#include "host_platform.h"
 #include "host_menu_settings.h"
 #include <array>
 #include <map>
@@ -27,8 +28,14 @@ using Bindings = std::array<std::array<int,SlotCount>, PhoneCount>;
 inline Bindings empty_bindings() { Bindings b{}; for(auto& slots:b)slots.fill(none);return b; }
 inline Bindings defaults(bool standard) {
     Bindings b=empty_bindings();
+#if defined(J2ME_HOST_VITA)
+    // PS Vita face diamond: □(Left)=左软, ○(Right)=右软, ×(Bottom)=确认, △(Top)=5.
+    b[SoftL][0]=X;b[SoftR][0]=B;b[Fire][0]=A;
+    b[N5][0]=Y;
+#else
     b[SoftL][0]=X;b[SoftR][0]=B;b[standard?Fire:N5][0]=A;
     b[Fire][standard?1:0]=Y;
+#endif
     b[N1][0]=L;b[N3][0]=R;b[N7][0]=ZL;b[N9][0]=ZR;
     b[Star][0]=Minus;b[Hash][0]=Plus;b[N0][0]=R3;
     b[standard?Up:N2][0]=DUp;b[standard?Down:N8][0]=DDown;

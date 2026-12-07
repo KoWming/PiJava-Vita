@@ -12,6 +12,7 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
     bool use_thread = VMS_EXEC(g_resume_request);
     VMS_EXEC(g_resume_request) = false;
     std::vector<Frame> local;
+    if (!use_thread) local.reserve(8);
     std::vector<Frame>* st = use_thread ? &current_context().frames : &local;
     RunScope scope(st, use_thread);
     Value result;
@@ -90,10 +91,16 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             r4_abort("CALLBACK_FUEL_LIMIT");
         }
         ++guard;
+        // Dense logic profile: independent of slice boundaries so the window is not
+        // limited to ~1/1024 of calls. Cost is one clock read per 16 invocations.
+        if (use_thread && (guard & 15) == 0 && VMS_RS(g_paint_depth) == 0 && !r4::state.active &&
+            paint_hotspots241::logic_enabled && paint_hotspots241::due(uint64_t(monotonic_ms())))
+            paint_hotspots241::sample_worker(*st);
         if (!r4::state.active && (guard > (VMS_EXEC(g_slice_ms) <= 4 ? 250000 : 1000000) || ((guard & 1023) == 0 && monotonic_ms() >= slice_deadline))) {
             city_sync_step(st->back(),st->size(),VMS_EXEC(g_fast_ops)+VMS_EXEC(g_slow_ops));
             guard = 0;
             VMS_EXEC(g_cuts)++;
+            diag_probe::vm_point(VMS_CL(g_classes)[st->back().method->class_id].name.c_str(),st->back().method->name.c_str(),st->back().method->desc.c_str(),st->back().pc);
             if(VMS_RS(g_paint_depth)>0)paint_hotspots241::sample(*st);
             else if(use_thread)paint_hotspots241::sample_worker(*st);
 #ifdef J2ME_TRACE_THROW
@@ -143,9 +150,10 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             guard+=fast-1;
             VMS_EXEC(g_fast_ops)+=uint64_t(fast);++VMS_EXEC(g_fast_blocks);
             if(r4::state.active){r4::state.charge(fast,use_thread);r4_quantum-=fast;r4::state.fast_ops+=fast;}
-#if J2ME_OPT_FAST_FALLTHROUGH && !defined(J2ME_P61_PROF)
+#if !defined(J2ME_P61_PROF)
             if constexpr(!ProfileMethods) {
-                if(fast<remaining && !VMS_NATIVE(g_native_jit).enabled) {
+                if((J2ME_OPT_FAST_FALLTHROUGH || !g_interpreter_fast3_reference) &&
+                   fast<remaining && !VMS_NATIVE(g_native_jit).enabled) {
                     // Early stop: the batch left this opcode's operands intact.
                     // fast<remaining proves the next outer ++guard cannot reach
                     // a 1024-op clock check, exceed the slice cap or exhaust R4
@@ -189,6 +197,35 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             } else die("ldc tag " + std::to_string(e.tag));
         };
         auto do_invoke = [&](int idx, bool is_static, bool is_interface, bool virtual_dispatch) {
+            // R112: top-level invoke wall time (diagnostic, only with g_timing_on).
+            struct s_invoke_scope {
+                int64_t t0; bool top; bool native_marked;
+                s_invoke_scope():t0(0),top(false),native_marked(false){
+                    if(VMS_EXEC(g_timing_on)){
+                        if(VMS_EXEC(g_invoke_depth)==0){top=true;t0=paint_clock_us();++VMS_EXEC(g_invoke_calls);}
+                        ++VMS_EXEC(g_invoke_depth);
+                    }
+                }
+                void pre_mark(){
+                    if(!top||native_marked)return;
+                    native_marked=true;
+                    const int64_t d=paint_clock_us()-t0;
+                    if(d>0)VMS_EXEC(g_invoke_pre_us)+=uint64_t(d);
+                    t0=paint_clock_us();
+                }
+                ~s_invoke_scope(){
+                    if(VMS_EXEC(g_timing_on)){
+                        --VMS_EXEC(g_invoke_depth);
+                        if(top){
+                            const int64_t d=paint_clock_us()-t0;
+                            if(d>0){
+                                VMS_EXEC(g_invoke_us)+=uint64_t(d);
+                                if(!native_marked)VMS_EXEC(g_invoke_pre_us)+=uint64_t(d);
+                            }
+                        }
+                    }
+                }
+            } s_invoke_scope_instance;
             if (is_interface) { u8(); u8(); }
             QuickSite& site = fr.method->quick[fr.op_pc];
             int argc = site.kind ? (int)site.argc : -1;
@@ -233,7 +270,9 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                 site.argc = (uint8_t)argc;
                 site.flags = (is_void ? 1 : 0) | (uint8_t(stream_intrinsic_kind(mm)) << 1);
                 site.intrinsic = (uint8_t)graphics_intrinsic(mm);
+                if (!site.intrinsic) site.intrinsic = m3g_batch4::classify_method(mm);
                 site.library_intrinsic = (uint8_t)library_intrinsic_kind(mm);
+                site.loading_intrinsic = (uint8_t)loading_intrinsic_kind(mm);
                 if (virtual_dispatch) {
                     site.kind = 4; site.vclass = runtime; site.va = mm->class_id; site.vb = mi;
                 } else {
@@ -249,6 +288,7 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                 return true;
             };
             if(is_static && retry_after_init(mm->class_id))return;
+            p2_probe_wrapper_entry(mm,a,n,ProfileMethods); // one resolved invoke observation; never handles the call
 #if J2ME_OPT_FLOAT_BITS && !defined(J2ME_P61_PROF)
             if constexpr(!ProfileMethods) {
                 if(!r4::state.active && !VMS_NATIVE(g_native_jit).enabled &&
@@ -304,7 +344,7 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                     push_frame(ctor,&value,1);st->back().return_object=true;st->back().constructed=value;return;
                 }
             }
-            const bool profiled_native = mm->native || (site.flags >> 1) || site.intrinsic || site.library_intrinsic;
+            const bool profiled_native = mm->native || (site.flags >> 1) || site.intrinsic || site.library_intrinsic || site.loading_intrinsic;
             ExecutionProfile::Context native_profile(VMS_EXEC(g_execution_profile),&mm->cpu_profile,ProfileMethods && profiled_native);
             if constexpr(ProfileMethods)if(mm->native)VMS_EXEC(g_execution_profile).called(mm->cpu_profile);
             unsigned r4_cost=0;Value r4_expected;
@@ -338,7 +378,40 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                     return;
                 }
             }
-            if (site.intrinsic) { gfx_intrinsic(site.intrinsic, a); return; }
+            if (site.loading_intrinsic) {
+                Value result;
+                // These bulk/allocating shortcuts have no R4 instruction-count
+                // certificate. The dispatcher rejects every deterministic mode.
+                if (loading_intrinsic_dispatch(site.loading_intrinsic, mm, a, result, r4::state.active)) {
+                    if constexpr(ProfileMethods)if(!mm->native)VMS_EXEC(g_execution_profile).called(mm->cpu_profile);
+                    if (!VMS_EXEC(g_thrown) && !is_void) push(result);
+                    return;
+                }
+            }
+            if (site.intrinsic) {
+                if (site.intrinsic < 16) { gfx_intrinsic(site.intrinsic, a); return; }
+                if (!r4::state.active) {
+                    Value b_res{};
+                    if (m3g_batch4::dispatch(site.intrinsic, mm, a, b_res)) {
+                        // 00.76 P0: a single native M3G renderSubmesh can occupy the VM
+                        // thread for tens of milliseconds; service the audio queue at
+                        // this host boundary so the 64 ms PCM target is not starved by
+                        // long native paint bursts. audio_refill_boundary() is idempotent,
+                        // reentrancy-guarded, and already skips reference/r4/paused paths.
+#if defined(J2ME_HOST_VITA)
+                        if (site.intrinsic == 19 && m3g_batch4::audio_pump_after_submesh) {
+                            audio_refill_boundary();
+                            ++m3g_batch4::audio_m3g_pumps;
+                        }
+#else
+                        (void)m3g_batch4::audio_pump_after_submesh;
+#endif
+                        if constexpr(ProfileMethods) VMS_EXEC(g_execution_profile).called(mm->cpu_profile);
+                        if (!VMS_EXEC(g_thrown) && !is_void) push(b_res);
+                        return;
+                    }
+                }
+            }
             if (mm->native && !(mm->flags & 0x0020) &&
                 VMS_CL(g_classes)[mm->class_id].name == "java/lang/System" &&
                 mm->name == "currentTimeMillis" && mm->desc == "()J") {
@@ -434,6 +507,12 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                             // before opening the next logical gate group.
                             if(VMS_RS(g_repaint) && VMS_EXEC(g_repaint_owner_ref)==context.ref) {
                                 VMS_RS(g_repaint)=false;repaint_current();
+                                if (current_context().unhandled) {
+                                    int ref = current_context().unhandled;
+                                    current_context().unhandled = 0;
+                                    throw_ref(ref);
+                                    if (VMS_EXEC(g_thrown)) return;
+                                }
                             }
                             if(previous==context.auto_fps.gate_previous)context.auto_fps.group_open=false;
                             if(VMS_EXEC(g_can_suspend)) {VMS_EXEC(g_speed_frame_open)=true;VMS_EXEC(g_yield)=true;}
@@ -496,7 +575,16 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                 }
                 bool previous_suspend=VMS_EXEC(g_can_suspend);
                 if(native_lock)VMS_EXEC(g_can_suspend)=false;
-                call_native(mm, nf);
+                diag_probe::native_enter(VMS_CL(g_classes)[mm->class_id].name.c_str(),mm->name.c_str(),mm->desc.c_str());
+                s_invoke_scope_instance.pre_mark();
+                call_native(mm, nf, &fr);
+                {
+                    const int64_t diag_native_us=diag_probe::native_exit();
+                    if(diag_native_us>200000){
+                        ++diag_probe::st().slow_natives;
+                        log_line("VMBLOCK kind=native "+VMS_CL(g_classes)[mm->class_id].name+"."+mm->name+" ms="+std::to_string(diag_native_us/1000));
+                    }
+                }
                 VMS_EXEC(g_can_suspend)=previous_suspend;
                 if (native_lock) monitor_exit(native_lock);
                 if (current_context().unhandled) { int ref = current_context().unhandled; current_context().unhandled = 0; throw_ref(ref); }
@@ -769,13 +857,35 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
         case 192: {
             int idx = u16();
             int ref = fr.stack.empty() ? 0 : fr.stack.back().ref;
-            if (ref && !type_compatible(ref, cp_class(owner, idx))) throw_new("java/lang/ClassCastException", cp_class(owner, idx));
+            if (ref) {
+                const std::string cname = cp_class(owner, idx);
+                if (!type_compatible(ref, cname)) {
+                    throw_new("java/lang/ClassCastException", cname);
+                } else if (!cname.empty() && cname[0] != '[') {
+                    auto it = VMS_CL(g_class_index).find(cname);
+                    if (it != VMS_CL(g_class_index).end() && !(VMS_CL(g_classes)[it->second].flags & 0x0200)) {
+                        auto& site = fr.method->quick[fr.op_pc];
+                        site.kind = 5;
+                        site.a = it->second;
+                    }
+                }
+            }
             break;
         }
         case 193: {
             int idx = u16();
             int ref = pop().ref;
-            push(Value::of_i(ref && type_compatible(ref, cp_class(owner, idx)) ? 1 : 0));
+            const std::string cname = cp_class(owner, idx);
+            const bool ok = ref && type_compatible(ref, cname);
+            if (!cname.empty() && cname[0] != '[') {
+                auto it = VMS_CL(g_class_index).find(cname);
+                if (it != VMS_CL(g_class_index).end() && !(VMS_CL(g_classes)[it->second].flags & 0x0200)) {
+                    auto& site = fr.method->quick[fr.op_pc];
+                    site.kind = 5;
+                    site.a = it->second;
+                }
+            }
+            push(Value::of_i(ok ? 1 : 0));
             break;
         }
         case 194: {
@@ -787,16 +897,19 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
         case 195: { int ref = pop().ref; if (!ref) throw_new("java/lang/NullPointerException", "monitorexit"); else monitor_exit(ref); break; }
         case 197: {
             int cls = u16(); int dims = u8(); std::string desc = cp_class(owner, cls);
-            if (dims < 1) { push(Value::of_ref(0)); break; }
+            if (dims < 1) { p2_multiarray_rejected(); push(Value::of_ref(0)); break; }
             std::vector<int> ds(dims);
             for (int i = dims - 1; i >= 0; --i) ds[i] = pop().i;
-            if (std::any_of(ds.begin(), ds.end(), [](int n) { return n < 0; })) { throw_new("java/lang/NegativeArraySizeException", "multianewarray"); break; }
+            if (std::any_of(ds.begin(), ds.end(), [](int n) { return n < 0; })) { p2_multiarray_rejected(); throw_new("java/lang/NegativeArraySizeException", "multianewarray"); break; }
+            const auto multi_census=p2_multiarray_begin(owner,fr.method,fr.op_pc,cls,dims,desc);
             std::function<int(int)> make = [&](int d) {
                 int ref = alloc_array(desc.substr(d), (size_t)ds[d]);
+                p2_multiarray_published(unsigned(d),uint32_t(ds[d]),ref);
                 if (d + 1 < dims) for (int i = 0; i < ds[d]; ++i) VMS_HEAP(g_heap)[ref].elems.set(i, Value::of_ref(make(d + 1)));
                 return ref;
             };
             push(Value::of_ref(make(0)));
+            p2_multiarray_complete(multi_census);
             break;
         }
         case 198: { int off = s16(); if (pop().ref == 0) branch(off); break; }

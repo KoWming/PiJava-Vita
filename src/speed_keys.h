@@ -36,6 +36,7 @@ inline bool is_hash_key(const std::string& k) {
 inline void load_cache(State& s) {
     s.cache.clear();
     std::ifstream in(s.cache_path().c_str(), std::ios::binary);
+    if (!in) in.open((s.cache_path() + ".previous").c_str(), std::ios::binary);
     std::string line;
     if (!in || !std::getline(in, line) || line != "J2ME_HASHCACHE 1") return;
     while (std::getline(in, line)) {
@@ -52,15 +53,36 @@ inline void load_cache(State& s) {
 
 inline bool save_cache(State& s) {
     if (!s.cache_dirty) return true;
+    std::string payload = "J2ME_HASHCACHE 1\n";
+    for (auto& kv : s.cache) {
+        payload += kv.first; payload += '\t';
+        payload += std::to_string(kv.second.size); payload += '\t';
+        payload += std::to_string(kv.second.mtime); payload += '\t';
+        payload += kv.second.sha; payload += '\n';
+    }
     const std::string tmp = s.cache_path() + ".tmp";
-    { std::ofstream out(tmp.c_str(), std::ios::binary | std::ios::trunc);
-      if (!out) return false;
-      out << "J2ME_HASHCACHE 1\n";
-      for (auto& kv : s.cache) out << kv.first << '\t' << kv.second.size << '\t' << kv.second.mtime << '\t' << kv.second.sha << '\n';
-      out.close(); if (out.fail()) { std::remove(tmp.c_str()); return false; } }
+    std::FILE* file = std::fopen(tmp.c_str(), "wb");
+    if (!file) return false;
+    bool ok = std::fwrite(payload.data(), 1, payload.size(), file) == payload.size();
+    if (ok && std::fflush(file) != 0) ok = false;
+#if !defined(_WIN32)
+    if (ok) {
+        const int fd = fileno(file);
+        if (fd < 0 || (fsync(fd) != 0 && errno != EINVAL && errno != ENOSYS && errno != EROFS)) ok = false;
+    }
+#endif
+    if (std::fclose(file) != 0) ok = false;
+    if (!ok) { std::remove(tmp.c_str()); return false; }
     if (std::rename(tmp.c_str(), s.cache_path().c_str()) != 0) {
-        std::remove(s.cache_path().c_str());
-        if (std::rename(tmp.c_str(), s.cache_path().c_str()) != 0) { std::remove(tmp.c_str()); return false; }
+        const std::string prev = s.cache_path() + ".previous";
+        std::remove(prev.c_str());
+        const bool backed = std::rename(s.cache_path().c_str(), prev.c_str()) == 0;
+        if (std::rename(tmp.c_str(), s.cache_path().c_str()) != 0) {
+            if (backed) (void)std::rename(prev.c_str(), s.cache_path().c_str());
+            std::remove(tmp.c_str());
+            return false;
+        }
+        if (backed) std::remove(prev.c_str());
     }
     s.cache_dirty = false;
     return true;

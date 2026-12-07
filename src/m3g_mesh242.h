@@ -1,4 +1,5 @@
 #pragma once
+#include "m3g_float_rounding.h"
 #include "vm_rs_fallback.h"
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Arithmetic translated from the bundled SkinnedMesh/M3GMath. No approximation
@@ -9,7 +10,10 @@
 namespace m3g_mesh242 {
 using m3g_texture238::add; using m3g_texture238::sub; using m3g_texture238::mul;
 using m3g_texture238::sar; using m3g_texture238::exact_class;
-static float divf(float x,float y){volatile float r=x/y;return r;}
+static float divf(float x,float y){
+    if(m3g_float_rounding::plain)return x/y;
+    volatile float r=x/y;return r;
+}
 static float get(ArrayStorage* a,size_t i){return bits_f(a->get(i).i);}
 static void put(ArrayStorage* a,size_t i,float x){a->set(i,Value::of_i(f_bits(x)));}
 static float dot(float a,float x,float b,float y,float c,float z){return add(add(mul(a,x),mul(b,y)),mul(c,z));}

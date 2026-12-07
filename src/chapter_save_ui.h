@@ -48,7 +48,8 @@ struct State {
         confirming=false;busy=false;open=!result.ok;note=result.error;return result;
     }
 };
-inline void render(uint32_t* frame,size_t pitch,const State& state,const host_menu::Text& text) {
+inline void render(uint32_t* frame,size_t pitch,const State& state,const host_menu::Text& text,
+                   const host_menu::PlatformHints* platform = nullptr) {
     if(!frame||pitch<1280||!state.open)return;
     using host_menu::color;
     host_menu::rect(frame,pitch,172,64,936,592,color(0xe4e9ee));
@@ -63,7 +64,21 @@ inline void render(uint32_t* frame,size_t pitch,const State& state,const host_me
         text(204,296,"目标原有进度会整体备份，来源存档保持不变。",muted,20,872);
         text(204,342,"仅适用于存档格式兼容的章节；不会转换即时存档。",muted,20,872);
         text(204,388,"完成后按 A 正常开始游戏，勿用 X 继续旧即时存档。",muted,20,872);
-        text(204,570,state.busy?"正在复制并校验存档，请稍候…":"A 确认导入    B 返回选择",accent,23,872);
+        if(state.busy){
+            text(204,570,"正在复制并校验存档，请稍候…",accent,23,872);
+        }else if(platform && platform->key_badge){
+            int x=204;
+            const auto hint=[&](const char* key,const char* label_txt,int w_txt,uint32_t col){
+                const int iw=std::max(26,platform->key_badge(nullptr,0,0,0,key,26));
+                platform->key_badge(frame,pitch,x+iw/2,582,key,26);
+                text(x+iw+8,570,label_txt,col,22,w_txt);
+                x+=iw+8+w_txt+34;
+            };
+            hint("A","确认导入",110,accent);
+            hint("B","返回选择",110,muted);
+        }else{
+            text(204,570,"A 确认导入    B 返回选择",accent,23,872);
+        }
     }else{
         text(204,176,"选择上一章（来源游戏）",muted,19,872);
         const int first=state.selected/State::rows*State::rows;
@@ -72,7 +87,20 @@ inline void render(uint32_t* frame,size_t pitch,const State& state,const host_me
             host_menu::rect(frame,pitch,200,y-4,880,40,color(i==state.selected?0xe4f2e9:0xf2f4f7));
             text(216,y+3,state.sources[i].label,i==state.selected?accent:ink,21,844);
         }
-        text(204,572,"↑ ↓ 选择  L / R 翻页  A 下一步  B 取消",muted,21,872);
+        if(platform && platform->key_badge){
+            int x=204;
+            const auto draw_b=[&](const char* key,int h){
+                const int iw=std::max(h,platform->key_badge(nullptr,0,0,0,key,h));
+                platform->key_badge(frame,pitch,x+iw/2,583,key,h);
+                x+=iw;
+            };
+            draw_b("DPAD",24); x+=8; text(x,572,"选择",muted,20,56); x+=72;
+            draw_b("L",22); x+=6; draw_b("R",22); x+=8; text(x,572,"翻页",muted,20,56); x+=72;
+            draw_b("A",24); x+=8; text(x,572,"下一步",muted,20,76); x+=94;
+            draw_b("B",24); x+=8; text(x,572,"取消",muted,20,56);
+        }else{
+            text(204,572,"↑ ↓ 选择  L / R 翻页  A 下一步  B 取消",muted,21,872);
+        }
     }
     if(!state.note.empty())text(204,524,state.note,red,18,872);
 }

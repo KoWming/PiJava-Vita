@@ -73,7 +73,7 @@ static bool execute_read_leaf(Method* m,const Value* args,int count,unsigned bud
     if(m->read_leaf_kind==4)return false;
 #endif
     if((m->read_leaf_kind==3 || m->read_leaf_kind==4) && !VMS_EXEC(g_fast_float241_enabled))return false;
-    struct Scratch {std::vector<Value> locals,stack;};
+    struct Scratch {SmallValueVec<16> locals,stack;};
     static thread_local Scratch scratch;
     Frame frame;frame.method=m;frame.locals.swap(scratch.locals);frame.stack.swap(scratch.stack);
     struct ReturnBuffers {

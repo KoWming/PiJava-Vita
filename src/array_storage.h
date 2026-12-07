@@ -9,6 +9,10 @@
 #include <string>
 #include <vector>
 #include "resource_version.h"
+#include "m3g_buffer_ops.h"
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 // The including translation unit must define Value before including this file.
 // Each Java element occupies only its JVM storage width. Floating-point values
@@ -26,8 +30,13 @@ public:
         }
         // Invalid requests leave the old contents intact. As with std::vector
         // elsewhere in the VM, allocation failure is fatal with -fno-exceptions.
-        std::vector<uint8_t> replacement(length * width, uint8_t{0});
-        bytes_.swap(replacement);
+        const std::size_t byte_len = length * width;
+        if (byte_len <= bytes_.capacity()) {
+            bytes_.assign(byte_len, uint8_t{0});
+        } else {
+            std::vector<uint8_t> replacement(byte_len, uint8_t{0});
+            bytes_.swap(replacement);
+        }
         length_ = static_cast<uint32_t>(length);
         width_ = static_cast<uint8_t>(width);
         kind_ = kind;
@@ -43,6 +52,234 @@ public:
     size_t last_reference_write() const { return last_reference_write_; }
     std::size_t payload_bytes() const { return bytes_.size(); }
     std::size_t capacity_bytes() const { return bytes_.capacity(); }
+
+    // Bulk float access for [F arrays. Byte payloads are copied with memcpy so
+    // unaligned storage stays defined; the fast matrix path uses this to avoid
+    // 48 per-element Value boxes and 16 separate version bumps.
+    bool read_floats(std::size_t index, float* out, std::size_t count) const {
+        if (kind_ != 'F' || count > length_ || index > length_ - count) return false;
+        std::memcpy(out, bytes_.data() + index * width_, count * sizeof(float));
+        return true;
+    }
+    bool write_floats(std::size_t index, const float* in, std::size_t count) {
+        if (kind_ != 'F' || count > length_ || index > length_ - count) return false;
+        content_version_ = resver::tick(); ++resver::g_stats.array_content; // P2.5 dirty barrier
+        std::memcpy(bytes_.data() + index * width_, in, count * sizeof(float));
+        return true;
+    }
+
+    bool read_ints(std::size_t index, int32_t* out, std::size_t count) const {
+        if (kind_ != 'I' || count > length_ || index > length_ - count) return false;
+        std::memcpy(out, bytes_.data() + index * width_, count * sizeof(int32_t));
+        return true;
+    }
+    bool write_ints(std::size_t index, const int32_t* in, std::size_t count) {
+        if (kind_ != 'I' || count > length_ || index > length_ - count) return false;
+        content_version_ = resver::tick(); ++resver::g_stats.array_content; // P2.5 dirty barrier
+        std::memcpy(bytes_.data() + index * width_, in, count * sizeof(int32_t));
+        return true;
+    }
+
+    // Exact-final-version primitive fill for a VM-owned, non-suspending native
+    // call. No allocation, callback, safepoint or version consumer may run here:
+    // intermediate set() stamps are deliberately not published. Keep the same
+    // final payload, clock and element-write count as count individual set()s,
+    // including the existing unsigned wrap semantics. Other kinds fall back.
+    bool fill_primitive_preserving_versions(std::size_t index, std::size_t count,
+                                           Value value) {
+        if ((kind_ != 'I' && kind_ != 'S') || count > length_ ||
+            index > length_ - count) return false;
+        if (count == 0) return true;
+        uint8_t* const begin = bytes_.data() + index * width_;
+        if (kind_ == 'I') m3g_buffer::fill(begin, count, static_cast<uint32_t>(value.i));
+        else m3g_buffer::fill(begin, count, static_cast<uint16_t>(value.i));
+        publish_bulk_element_writes(count);
+        return true;
+    }
+
+    // The two native Graphics target transfers use distinct, pre-sized buffers.
+    // Preserve set()'s final version for import and get()'s read-only behavior
+    // for export; neither transfer exposes a mutable VM pointer to the caller.
+    bool import_m3g_rgb(const uint8_t* rgb, const uint8_t* alpha, std::size_t count) {
+        if (kind_ != 'I' || count != length_ || (count && !rgb)) return false;
+        if (!count) return true;
+        if (alpha) m3g_buffer::rgb_to_argb<true>(bytes_.data(), rgb, alpha, count);
+        else m3g_buffer::rgb_to_argb<false>(bytes_.data(), rgb, nullptr, count);
+        publish_bulk_element_writes(count);
+        return true;
+    }
+    bool export_m3g_rgb(uint8_t* rgb, std::size_t stride, std::size_t top,
+                        std::size_t left, std::size_t rows, std::size_t columns) const {
+        if (kind_ != 'I' || !stride || left > stride || columns > stride - left) return false;
+        const std::size_t height = length_ / stride;
+        if (height * stride != length_ || top > height || rows > height - top) return false;
+        if (!rows || !columns) return true;
+        if (!rgb) return false;
+        std::size_t i = top * stride + left;
+        if (columns == stride) {
+            m3g_buffer::argb_to_rgb(rgb + 3 * i, bytes_.data() + 4 * i, rows * stride);
+        } else {
+            for (std::size_t row = 0; row < rows; ++row, i += stride)
+                m3g_buffer::argb_to_rgb(rgb + 3 * i, bytes_.data() + 4 * i, columns);
+        }
+        return true;
+    }
+    // Prefix-bounded variants for callers whose backing [I array may be reused
+    // across smaller render targets (e.g. Micro3D Graphics3D.frameBuffer).
+    bool import_m3g_rgb_prefix(const uint8_t* rgb, const uint8_t* alpha, std::size_t count) {
+        if (kind_ != 'I' || count > length_ || (count && !rgb)) return false;
+        if (!count) return true;
+        if (alpha) m3g_buffer::rgb_to_argb<true>(bytes_.data(), rgb, alpha, count);
+        else m3g_buffer::rgb_to_argb<false>(bytes_.data(), rgb, nullptr, count);
+        publish_bulk_element_writes(count);
+        return true;
+    }
+    bool export_m3g_rgb_prefix(uint8_t* rgb, std::size_t stride, std::size_t height,
+                               std::size_t top, std::size_t left,
+                               std::size_t rows, std::size_t columns) const {
+        if (kind_ != 'I' || !stride || !height || stride > length_ / height ||
+            left > stride || columns > stride - left ||
+            top > height || rows > height - top) return false;
+        if (!rows || !columns) return true;
+        if (!rgb) return false;
+        std::size_t i = top * stride + left;
+        if (columns == stride) {
+            m3g_buffer::argb_to_rgb(rgb + 3 * i, bytes_.data() + 4 * i, rows * stride);
+        } else {
+            for (std::size_t row = 0; row < rows; ++row, i += stride)
+                m3g_buffer::argb_to_rgb(rgb + 3 * i, bytes_.data() + 4 * i, columns);
+        }
+        return true;
+    }
+
+    // Bulk float geometry transforms for VM-owned native M3G calls. Preserve
+    // Java's exact row-major evaluation order, byte-safe memcpy load/store,
+    // and exact per-element final content version and write count.
+    bool transform_floats_4(const float m[16]) {
+        if (kind_ != 'F' || (length_ & 3u)) return false;
+        if (!length_) return true;
+        uint8_t* const p = bytes_.data();
+#if defined(__ARM_NEON)
+        const float c0_arr[4] = {m[0], m[4], m[8],  m[12]};
+        const float c1_arr[4] = {m[1], m[5], m[9],  m[13]};
+        const float c2_arr[4] = {m[2], m[6], m[10], m[14]};
+        const float c3_arr[4] = {m[3], m[7], m[11], m[15]};
+        const float32x4_t c0 = vld1q_f32(c0_arr);
+        const float32x4_t c1 = vld1q_f32(c1_arr);
+        const float32x4_t c2 = vld1q_f32(c2_arr);
+        const float32x4_t c3 = vld1q_f32(c3_arr);
+        for (std::size_t i = 0; i < length_; i += 4) {
+            float v[4], o[4];
+            std::memcpy(v, p + i * sizeof(float), sizeof(v));
+            float32x4_t acc = vaddq_f32(vmulq_n_f32(c0, v[0]), vmulq_n_f32(c1, v[1]));
+            acc = vaddq_f32(acc, vmulq_n_f32(c2, v[2]));
+            acc = vaddq_f32(acc, vmulq_n_f32(c3, v[3]));
+            vst1q_f32(o, acc);
+            std::memcpy(p + i * sizeof(float), o, sizeof(o));
+        }
+#else
+        for (std::size_t i = 0; i < length_; i += 4) {
+            float v[4], o[4];
+            std::memcpy(v, p + i * sizeof(float), sizeof(v));
+            for (int r = 0; r < 4; ++r)
+                o[r] = m[4 * r] * v[0] + m[4 * r + 1] * v[1] + m[4 * r + 2] * v[2] + m[4 * r + 3] * v[3];
+            std::memcpy(p + i * sizeof(float), o, sizeof(o));
+        }
+#endif
+        publish_bulk_element_writes(length_);
+        return true;
+    }
+    bool transform_floats_2(const float m[16]) {
+        if (kind_ != 'F' || (length_ & 1u)) return false;
+        if (!length_) return true;
+        uint8_t* const p = bytes_.data();
+        for (std::size_t i = 0; i < length_; i += 2) {
+            float v[2], o[2];
+            std::memcpy(v, p + i * sizeof(float), sizeof(v));
+            o[0] = m[0] * v[0] + m[1] * v[1] + m[3];
+            o[1] = m[4] * v[0] + m[5] * v[1] + m[7];
+            std::memcpy(p + i * sizeof(float), o, sizeof(o));
+        }
+        publish_bulk_element_writes(length_);
+        return true;
+    }
+    bool transform_vertices_from(const ArrayStorage& src, std::size_t count, int dims,
+                                 bool w_one, const float m[16]) {
+        if (this == &src || kind_ != 'F' || (dims != 2 && dims != 3)) return false;
+        if (src.kind_ != 'B' && src.kind_ != 'S') return false;
+        if (count > length_ / 4u || count > src.length_ / std::size_t(dims)) return false;
+        if (!count) return true;
+        const float w = w_one ? 1.0f : 0.0f;
+        uint8_t* const dst = bytes_.data();
+        const uint8_t* const in = src.bytes_.data();
+#if defined(__ARM_NEON)
+        const float c0_arr[4] = {m[0], m[4], m[8],  m[12]};
+        const float c1_arr[4] = {m[1], m[5], m[9],  m[13]};
+        const float c2_arr[4] = {m[2], m[6], m[10], m[14]};
+        const float c3_arr[4] = {m[3] * w, m[7] * w, m[11] * w, m[15] * w};
+        const float32x4_t c0 = vld1q_f32(c0_arr);
+        const float32x4_t c1 = vld1q_f32(c1_arr);
+        const float32x4_t c2 = vld1q_f32(c2_arr);
+        const float32x4_t c3 = vld1q_f32(c3_arr);
+        if (src.kind_ == 'B') {
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::size_t s = i * std::size_t(dims);
+                const float x = float(static_cast<int8_t>(in[s]));
+                const float y = float(static_cast<int8_t>(in[s + 1]));
+                const float z = dims == 3 ? float(static_cast<int8_t>(in[s + 2])) : 0.0f;
+                float o[4];
+                float32x4_t acc = vaddq_f32(vmulq_n_f32(c0, x), vmulq_n_f32(c1, y));
+                acc = vaddq_f32(acc, vmulq_n_f32(c2, z));
+                acc = vaddq_f32(acc, c3);
+                vst1q_f32(o, acc);
+                std::memcpy(dst + i * 4 * sizeof(float), o, sizeof(o));
+            }
+        } else {
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::size_t s = i * std::size_t(dims);
+                int16_t raw[3] = {0, 0, 0};
+                std::memcpy(raw, in + s * sizeof(int16_t), std::size_t(dims) * sizeof(int16_t));
+                const float x = float(raw[0]);
+                const float y = float(raw[1]);
+                const float z = dims == 3 ? float(raw[2]) : 0.0f;
+                float o[4];
+                float32x4_t acc = vaddq_f32(vmulq_n_f32(c0, x), vmulq_n_f32(c1, y));
+                acc = vaddq_f32(acc, vmulq_n_f32(c2, z));
+                acc = vaddq_f32(acc, c3);
+                vst1q_f32(o, acc);
+                std::memcpy(dst + i * 4 * sizeof(float), o, sizeof(o));
+            }
+        }
+#else
+        if (src.kind_ == 'B') {
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::size_t s = i * std::size_t(dims);
+                const float x = float(static_cast<int8_t>(in[s]));
+                const float y = float(static_cast<int8_t>(in[s + 1]));
+                const float z = dims == 3 ? float(static_cast<int8_t>(in[s + 2])) : 0.0f;
+                float o[4];
+                for (int r = 0; r < 4; ++r)
+                    o[r] = m[4 * r] * x + m[4 * r + 1] * y + m[4 * r + 2] * z + m[4 * r + 3] * w;
+                std::memcpy(dst + i * 4 * sizeof(float), o, sizeof(o));
+            }
+        } else {
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::size_t s = i * std::size_t(dims);
+                int16_t raw[3] = {0, 0, 0};
+                std::memcpy(raw, in + s * sizeof(int16_t), std::size_t(dims) * sizeof(int16_t));
+                const float x = float(raw[0]);
+                const float y = float(raw[1]);
+                const float z = dims == 3 ? float(raw[2]) : 0.0f;
+                float o[4];
+                for (int r = 0; r < 4; ++r)
+                    o[r] = m[4 * r] * x + m[4 * r + 1] * y + m[4 * r + 2] * z + m[4 * r + 3] * w;
+                std::memcpy(dst + i * 4 * sizeof(float), o, sizeof(o));
+            }
+        }
+#endif
+        publish_bulk_element_writes(count * 4u);
+        return true;
+    }
 
     Value get(std::size_t index) const {
         assert(index < length_);
@@ -108,6 +345,7 @@ public:
     const uint8_t* byte_data() const {
         return kind_ == 'B' || kind_ == 'Z' ? bytes_.data() : nullptr;
     }
+
     // P2.5: the mutable byte view IS a write barrier (short borrow: write immediately, keep nothing).
     // Read-only callers use the const overload / read_bytes().
     uint8_t* byte_data() {
@@ -120,6 +358,40 @@ public:
     uint64_t content_version() const { return content_version_; }
     // Raw payload for verification hashing only (read-only).
     const uint8_t* raw_payload() const { return bytes_.data(); }
+    const int32_t* ref_data() const {
+        return kind_ == 'R' ? reinterpret_cast<const int32_t*>(bytes_.data()) : nullptr;
+    }
+    // Untracked raw [I write pointer for VM-owned bulk loops that publish their
+    // exact element-write count via publish_bulk_element_writes() before returning.
+    int32_t* raw_int_write_untracked() {
+        return kind_ == 'I' ? reinterpret_cast<int32_t*>(bytes_.data()) : nullptr;
+    }
+    void clear_to_empty() {
+        if (!bytes_.empty() || bytes_.capacity() > 0) {
+            std::vector<uint8_t>().swap(bytes_);
+        }
+        length_ = 0;
+        width_ = 0;
+        kind_ = 0;
+        reference_version_ = 0;
+        layout_version_ = 0;
+        content_version_ = 0;
+        last_reference_write_ = SIZE_MAX;
+    }
+    void recycle_to_empty() {
+        if (bytes_.capacity() > 256u) {
+            std::vector<uint8_t>().swap(bytes_);
+        } else {
+            bytes_.clear();
+        }
+        length_ = 0;
+        width_ = 0;
+        kind_ = 0;
+        reference_version_ = 0;
+        layout_version_ = 0;
+        content_version_ = 0;
+        last_reference_write_ = SIZE_MAX;
+    }
     const int32_t* int_data() const {
         return kind_ == 'I' || kind_ == 'F' ? reinterpret_cast<const int32_t*>(bytes_.data()) : nullptr;
     }
@@ -135,6 +407,31 @@ public:
         if (kind_ != 'S' && kind_ != 'C') return nullptr;
         content_version_ = resver::tick(); ++resver::g_stats.array_view;
         return reinterpret_cast<int16_t*>(bytes_.data());
+    }
+    // Same final payload/stamps as count float set() calls. VM-owned native
+    // caller only: no Java callback, allocation, safepoint or version observer
+    // may run while the bytes are copied and their final stamp is published.
+    bool copy_floats_preserving_versions(std::size_t index, const float* in, std::size_t count) {
+        if (kind_ != 'F' || count > length_ || index > length_ - count) return false;
+        if (!count) return true;
+        if (!in) return false;
+        std::memcpy(bytes_.data() + index * sizeof(float), in, count * sizeof(float));
+        publish_bulk_element_writes(count);
+        return true;
+    }
+    // A single Java primitive-arraycopy destination barrier, not an element
+    // store or a dirty read-view. Only bounded B/S copies use this lease; the
+    // native caller must finish without callbacks/GC and must not retain it.
+    uint8_t* begin_primitive_copy_write(char expected_kind) {
+        if ((expected_kind != 'B' && expected_kind != 'S') || kind_ != expected_kind) return nullptr;
+        content_version_ = resver::tick(); ++resver::g_stats.array_content;
+        return bytes_.data();
+    }
+    void publish_bulk_element_writes(std::size_t count) {
+        if (!count) return;
+        resver::g_clock += static_cast<uint64_t>(count);
+        content_version_ = resver::g_clock;
+        resver::g_stats.array_content += static_cast<uint64_t>(count);
     }
 
 private:

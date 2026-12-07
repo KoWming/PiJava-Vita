@@ -7,6 +7,7 @@
 #include "nokia_ott236.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -40,7 +41,35 @@ private:
     };
     std::array<Player,MaxHandles> players_{};
     std::array<double,2048> sine_{}; std::array<double,128> frequencies_{};
+    double decayStepDrum_ = 1.0, decayStepProg16_ = 1.0, decayStepOther_ = 1.0;
+    double prog16TailStep_ = 1.0, kickFreqStep_ = 1.0;
     std::deque<int> ends_; int nextHandle_ = 1; size_t totalBytes_ = 0; bool paused_ = false;
+    bool fastSynth_ = true;
+    using LockFn = void(*)(void*);
+    LockFn lockFn_ = nullptr, unlockFn_ = nullptr;
+    void* lockCtx_ = nullptr;
+    std::atomic<bool> pausedAtomic_{false}, hasEndsAtomic_{false};
+    std::atomic<uint32_t> loadedAtomic_{0}, activeAtomic_{0};
+    struct LockGuard {
+        const Engine* e;
+        explicit LockGuard(const Engine* eng) noexcept : e(eng) { if (e->lockFn_) e->lockFn_(e->lockCtx_); }
+        ~LockGuard() noexcept { if (e->unlockFn_) e->unlockFn_(e->lockCtx_); }
+        LockGuard(const LockGuard&) = delete;
+        LockGuard& operator=(const LockGuard&) = delete;
+    };
+    void syncAtomicsLocked() noexcept {
+        uint32_t ld = 0, ac = 0;
+        for (const auto& p : players_) {
+            if (p.handle) {
+                ++ld;
+                if (p.state == Started) ++ac;
+            }
+        }
+        loadedAtomic_.store(ld, std::memory_order_release);
+        activeAtomic_.store(ac, std::memory_order_release);
+        pausedAtomic_.store(paused_, std::memory_order_release);
+        hasEndsAtomic_.store(!ends_.empty(), std::memory_order_release);
+    }
     static uint16_t be16(const uint8_t* p) { return uint16_t(uint16_t(p[0]) << 8 | p[1]); }
     static uint32_t be32(const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
     static uint16_t le16(const uint8_t* p) { return uint16_t(p[0] | uint16_t(p[1]) << 8); }
@@ -185,24 +214,433 @@ private:
             for(auto& v:p.voices)if(v.active){double age=double(p.frame-v.begin)/SampleRate;v.phase=std::fmod(age*frequencies_[size_t(v.note)],1.0);if((v.released&&p.frame-v.release>=3840)||(v.channel==9&&age>1))v.active=false;}}
     }
     static int16_t quantize(double x) {x=std::max(-1.0,std::min(1.0,x));return int16_t(std::lrint(x*32767));}
+    static int16_t quantizeFast(double x) {
+        if (x > 1.0) return 32767;
+        if (x < -1.0) return -32767;
+        if (!(x >= -1.0)) return 0; // NaN guard
+        const double scaled = x * 32767.0;
+        return int16_t(scaled >= 0.0 ? int32_t(scaled + 0.5) : int32_t(scaled - 0.5));
+    }
+    void renderVoiceSegment(Player& p, Voice& v, size_t seg, double* mixL, double* mixR) {
+        if (!v.active || seg == 0) return;
+        if (p.frame < v.begin || (v.released && p.frame < v.release)) {
+            const uint64_t savedFrame = p.frame;
+            const auto& ch = p.channels[size_t(v.channel)];
+            const double pVol = p.volume / 100.0;
+            for (size_t i = 0; i < seg && v.active; ++i) {
+                p.frame = savedFrame + i;
+                const double s = voiceSample(p, v) * pVol;
+                if (mixL) { mixL[i] += s * ch.panLeft; mixR[i] += s * ch.panRight; }
+            }
+            p.frame = savedFrame;
+            return;
+        }
+        const bool drum = v.channel == 9;
+        const uint64_t age0Frames = p.frame - v.begin;
+        size_t live = seg;
+        bool endsVoice = false;
+        if (v.released) {
+            const uint64_t rel0Frames = p.frame - v.release;
+            if (rel0Frames >= 3840) { v.active = false; return; }
+            const uint64_t relRem = 3840 - rel0Frames;
+            if (relRem <= live) { live = size_t(relRem); endsVoice = true; }
+        }
+        if (drum) {
+            if (age0Frames > uint64_t(SampleRate)) { v.active = false; return; }
+            const uint64_t drumRem = uint64_t(SampleRate) + 1 - age0Frames;
+            if (drumRem <= live) { live = size_t(drumRem); endsVoice = true; }
+        }
+        constexpr double kInvRate = 1.0 / double(SampleRate);
+        constexpr double kAttackStep = 200.0 / double(SampleRate);
+        constexpr double kReleaseStep = 1.0 / 3840.0;
+        const auto& ch = p.channels[size_t(v.channel)];
+        const double baseGain = (v.velocity / 127.0) * (ch.volume / 127.0) * (ch.expression / 127.0) * 0.18 * (p.volume / 100.0);
+        const double gainL = baseGain * ch.panLeft;
+        const double gainR = baseGain * ch.panRight;
+        const double age0 = double(age0Frames) * kInvRate;
+        const bool prog16 = !drum && v.program < 16;
+        const double decayRate = drum ? 15.0 : (prog16 ? 2.0 : 0.25);
+        const double decayStep = drum ? decayStepDrum_ : (prog16 ? decayStepProg16_ : decayStepOther_);
+        double decay = std::exp(-age0 * decayRate);
+        double progTail = prog16 ? std::exp(-age0 * 0.8) : 1.0;
+        const bool released = v.released;
+        double relEnv = released ? (1.0 - double(p.frame - v.release) * kReleaseStep) : 1.0;
+        double phase = v.phase;
+        if (!std::isfinite(phase)) phase = 0.0;
+        else if (phase < 0.0 || phase >= 1.0) phase -= std::floor(phase);
+        const double* const sinTab = sine_.data();
+        double lastEnv = v.envelope;
+
+        if (drum) {
+            uint32_t noiseState = v.noise;
+            const bool isKick = (v.note == 35 || v.note == 36);
+            const bool isTom = (!isKick && v.note >= 41 && v.note <= 50 && v.note != 42 && v.note != 44 && v.note != 46);
+            const bool isSnare = (!isKick && !isTom && (v.note == 38 || v.note == 40));
+            const double fixedStep = isTom ? double(80 + (v.note - 41) * 12) * kInvRate
+                                           : (frequencies_[size_t(v.note)] * ch.bendScale * kInvRate);
+            double kickExp = isKick ? std::exp(-age0 * 30.0) : 0.0;
+            const size_t atkEnd = age0Frames < 240 ? std::min<size_t>(live, size_t(240 - age0Frames)) : 0;
+            double attack = double(age0Frames) * kAttackStep;
+            for (size_t i = 0; i < live; ++i) {
+                double env = (i < atkEnd ? attack : 1.0) * decay;
+                if (i < atkEnd) attack += kAttackStep;
+                if (released) { env *= relEnv; relEnv -= kReleaseStep; }
+                noiseState ^= noiseState << 13;
+                noiseState ^= noiseState >> 17;
+                noiseState ^= noiseState << 5;
+                double wave;
+                if (isKick) {
+                    wave = sinTab[uint32_t(phase * 2048.0) & 2047u];
+                    phase += (55.0 + 80.0 * kickExp) * kInvRate;
+                    kickExp *= kickFreqStep_;
+                } else {
+                    const double n = double(int32_t(noiseState)) * (1.0 / 2147483648.0);
+                    if (isTom) wave = 0.8 * sinTab[uint32_t(phase * 2048.0) & 2047u] + 0.2 * n;
+                    else if (isSnare) wave = 0.75 * n + 0.25 * sinTab[uint32_t(phase * 2048.0) & 2047u];
+                    else wave = n;
+                    phase += fixedStep;
+                }
+                if (phase >= 1.0) phase -= (phase < 2.0 ? 1.0 : std::floor(phase));
+                decay *= decayStep;
+                lastEnv = env;
+                if (mixL) {
+                    const double s = wave * env;
+                    mixL[i] += s * gainL;
+                    mixR[i] += s * gainR;
+                }
+            }
+            v.noise = noiseState;
+        } else {
+            const double phaseStep = frequencies_[size_t(v.note)] * ch.bendScale * kInvRate;
+            const bool fastWrap = (phaseStep >= 0.0 && phaseStep < 1.0);
+            const int family = v.program / 8;
+            const size_t atkEnd = age0Frames < 240 ? std::min<size_t>(live, size_t(240 - age0Frames)) : 0;
+            double attack = double(age0Frames) * kAttackStep;
+
+            auto emitWave = [&](auto waveFn) {
+                if (!mixL) {
+                    // Silent advance: phase advances identically; compute final envelope only.
+                    phase += phaseStep * double(live);
+                    phase -= std::floor(phase);
+                    if (live > 0) {
+                        const double ageLast = double(age0Frames + live - 1) * kInvRate;
+                        double env = std::min(1.0, ageLast * 200.0) * (0.65 + 0.35 * std::exp(-ageLast * decayRate));
+                        if (prog16) env *= std::exp(-ageLast * 0.8);
+                        if (released) env *= 1.0 - double(p.frame + live - 1 - v.release) * kReleaseStep;
+                        lastEnv = env;
+                    }
+                    return;
+                }
+                size_t i = 0;
+                // Attack sub-segment (first <= 5 ms of a note)
+                for (; i < atkEnd; ++i) {
+                    double env = attack * (0.65 + 0.35 * decay);
+                    attack += kAttackStep;
+                    if (prog16) { env *= progTail; progTail *= prog16TailStep_; }
+                    if (released) { env *= relEnv; relEnv -= kReleaseStep; }
+                    const double s = waveFn(phase) * env;
+                    mixL[i] += s * gainL;
+                    mixR[i] += s * gainR;
+                    phase += phaseStep;
+                    if (fastWrap) { if (phase >= 1.0) phase -= 1.0; }
+                    else phase -= std::floor(phase);
+                    decay *= decayStep;
+                    lastEnv = env;
+                }
+                // Steady post-attack sub-segment (hot path: >99% of note lifetime)
+                if (!prog16 && !released && fastWrap) {
+                    for (; i < live; ++i) {
+                        const double env = 0.65 + 0.35 * decay;
+                        const double s = waveFn(phase) * env;
+                        mixL[i] += s * gainL;
+                        mixR[i] += s * gainR;
+                        phase += phaseStep;
+                        if (phase >= 1.0) phase -= 1.0;
+                        decay *= decayStep;
+                        lastEnv = env;
+                    }
+                } else {
+                    for (; i < live; ++i) {
+                        double env = 0.65 + 0.35 * decay;
+                        if (prog16) { env *= progTail; progTail *= prog16TailStep_; }
+                        if (released) { env *= relEnv; relEnv -= kReleaseStep; }
+                        const double s = waveFn(phase) * env;
+                        mixL[i] += s * gainL;
+                        mixR[i] += s * gainR;
+                        phase += phaseStep;
+                        if (fastWrap) { if (phase >= 1.0) phase -= 1.0; }
+                        else phase -= std::floor(phase);
+                        decay *= decayStep;
+                        lastEnv = env;
+                    }
+                }
+            };
+
+            switch (family) {
+                case 0:
+                    emitWave([sinTab](double ph) {
+                        const double p2 = ph * 2048.0;
+                        return 0.65 * sinTab[uint32_t(p2) & 2047u] + 0.23 * sinTab[uint32_t(p2 * 2.0) & 2047u] + 0.12 * sinTab[uint32_t(p2 * 3.0) & 2047u];
+                    }); break;
+                case 1:
+                    emitWave([sinTab](double ph) {
+                        const double p2 = ph * 2048.0;
+                        return 0.80 * sinTab[uint32_t(p2) & 2047u] + 0.20 * sinTab[uint32_t(p2 * 4.0) & 2047u];
+                    }); break;
+                case 2:
+                    emitWave([sinTab](double ph) {
+                        const double p2 = ph * 2048.0;
+                        return 0.55 * sinTab[uint32_t(p2) & 2047u] + 0.25 * sinTab[uint32_t(p2 * 2.0) & 2047u] + 0.20 * sinTab[uint32_t(p2 * 4.0) & 2047u];
+                    }); break;
+                case 3: case 4:
+                    emitWave([sinTab](double ph) {
+                        const double p2 = ph * 2048.0;
+                        return 0.65 * sinTab[uint32_t(p2) & 2047u] + 0.20 * sinTab[uint32_t(p2 * 2.0) & 2047u] + 0.15 * sinTab[uint32_t(p2 * 3.0) & 2047u];
+                    }); break;
+                case 5: case 6: case 7:
+                    emitWave([sinTab](double ph) {
+                        const double p2 = ph * 2048.0;
+                        return 0.60 * sinTab[uint32_t(p2) & 2047u] + 0.25 * sinTab[uint32_t(p2 * 2.0) & 2047u] + 0.15 * sinTab[uint32_t(p2 * 3.0) & 2047u];
+                    }); break;
+                case 8:
+                    emitWave([sinTab](double ph) {
+                        const double p2 = ph * 2048.0;
+                        return 0.70 * sinTab[uint32_t(p2) & 2047u] + 0.30 * sinTab[uint32_t(p2 * 3.0) & 2047u];
+                    }); break;
+                case 9:
+                    emitWave([sinTab](double ph) {
+                        return sinTab[uint32_t(ph * 2048.0) & 2047u];
+                    }); break;
+                case 10:
+                    emitWave([sinTab](double ph) {
+                        const double p2 = ph * 2048.0;
+                        return 0.55 * sinTab[uint32_t(p2) & 2047u] + 0.30 * sinTab[uint32_t(p2 * 2.0) & 2047u] + 0.15 * sinTab[uint32_t(p2 * 4.0) & 2047u];
+                    }); break;
+                default:
+                    emitWave([sinTab](double ph) {
+                        const double p2 = ph * 2048.0;
+                        return 0.80 * sinTab[uint32_t(p2) & 2047u] + 0.20 * sinTab[uint32_t(p2 * 2.0) & 2047u];
+                    }); break;
+            }
+        }
+        v.phase = phase;
+        v.envelope = lastEnv;
+        if (endsVoice && live < seg) v.active = false;
+    }
+    void renderReference(int16_t* stereo, size_t frames, Player* const* active, size_t activeCount) {
+        for(size_t f=0;f<frames;++f) {
+            double left=0,right=0;
+            for(size_t a=0;a<activeCount;++a) {
+                Player& p=*active[a];if(p.state!=Started)continue;
+                while(p.frame>=p.frames) {if(p.remaining==-1||p.remaining>1){if(p.remaining>1)--p.remaining;uint64_t extra=p.frame-p.frames;int fraction=p.rateFraction;rewind(p);p.frame=extra;p.rateFraction=fraction;}else {p.frame=p.frames;p.rateFraction=0;p.state=Prefetched;p.voices={};if(ends_.size()<64)ends_.push_back(p.handle);break;}}
+                if(p.state!=Started)continue;
+                double l=0,r=0;
+                if(p.midi) {while(p.cursor<p.events.size()&&p.events[p.cursor].at<=p.frame)dispatch(p,p.events[p.cursor++]);
+                    for(auto& v:p.voices)if(v.active) {double sample=voiceSample(p,v);const auto& channel=p.channels[size_t(v.channel)];l+=sample*channel.panLeft;r+=sample*channel.panRight;}}
+                else {uint64_t pos=p.frame*p.pcmRate;size_t index=size_t(pos/SampleRate);double fraction=double(pos%SampleRate)/SampleRate;
+                    if(p.rateFraction){fraction+=double(p.rateFraction)*p.pcmRate/(100000.0*SampleRate);index+=size_t(fraction);fraction-=size_t(fraction);}
+                    size_t count=p.pcm.size()/size_t(p.pcmChannels);size_t next=std::min(index+1,count-1);index=std::min(index,count-1);
+                    l=(p.pcm[index*size_t(p.pcmChannels)]*(1-fraction)+p.pcm[next*size_t(p.pcmChannels)]*fraction)/32768.0;
+                    if(p.pcmChannels==2)r=(p.pcm[index*2+1]*(1-fraction)+p.pcm[next*2+1]*fraction)/32768.0;else r=l;}
+                left+=l*(p.volume/100.0);right+=r*(p.volume/100.0);
+                p.rateFraction+=p.rate;p.frame+=uint64_t(p.rateFraction/100000);p.rateFraction%=100000;
+                // A >1x step may consume the last frame of more than one short loop.
+                while(p.frame>p.frames && (p.remaining==-1 || p.remaining>1)) {
+                    if(p.remaining>1)--p.remaining;
+                    uint64_t extra=p.frame-p.frames;int fraction=p.rateFraction;
+                    rewind(p);p.frame=extra;p.rateFraction=fraction;
+                }
+                if(p.frame>=p.frames&&p.remaining==1){p.frame=p.frames;p.rateFraction=0;p.state=Prefetched;p.voices={};if(ends_.size()<64)ends_.push_back(p.handle);}
+            }
+            if(stereo){stereo[f*2]=quantize(left);stereo[f*2+1]=quantize(right);}
+        }
+    }
+    void renderFast(int16_t* stereo, size_t frames, Player* const* active, size_t activeCount) {
+        constexpr size_t Chunk = 256;
+        double mixL[Chunk];
+        double mixR[Chunk];
+        for (size_t base = 0; base < frames; base += Chunk) {
+            const size_t chunk = std::min<size_t>(Chunk, frames - base);
+            if (stereo) {
+                std::memset(mixL, 0, chunk * sizeof(double));
+                std::memset(mixR, 0, chunk * sizeof(double));
+            }
+            size_t off = 0;
+            while (off < chunk) {
+                // Step 1: advance loop wraps and dispatch due MIDI events at the current frame.
+                size_t seg = chunk - off;
+                bool anyStarted = false;
+                for (size_t a = 0; a < activeCount; ++a) {
+                    Player& p = *active[a];
+                    if (p.state != Started) continue;
+                    while (p.frame >= p.frames) {
+                        if (p.remaining == -1 || p.remaining > 1) {
+                            if (p.remaining > 1) --p.remaining;
+                            uint64_t extra = p.frame - p.frames;
+                            int fraction = p.rateFraction;
+                            rewind(p);
+                            p.frame = extra;
+                            p.rateFraction = fraction;
+                        } else {
+                            p.frame = p.frames; p.rateFraction = 0; p.state = Prefetched; p.voices = {};
+                            if (ends_.size() < 64) ends_.push_back(p.handle);
+                            break;
+                        }
+                    }
+                    if (p.state != Started) continue;
+                    anyStarted = true;
+                    if (p.midi) {
+                        while (p.cursor < p.events.size() && p.events[p.cursor].at <= p.frame)
+                            dispatch(p, p.events[p.cursor++]);
+                        if (p.rate == 100000 && p.rateFraction == 0) {
+                            uint64_t stopAt = p.frames;
+                            if (p.cursor < p.events.size() && p.events[p.cursor].at < stopAt)
+                                stopAt = p.events[p.cursor].at;
+                            const uint64_t avail = stopAt > p.frame ? (stopAt - p.frame) : 1;
+                            if (avail < seg) seg = size_t(avail);
+                        } else {
+                            seg = 1;
+                        }
+                    } else if (p.rate == 100000 && p.rateFraction == 0) {
+                        const uint64_t avail = p.frames > p.frame ? (p.frames - p.frame) : 1;
+                        if (avail < seg) seg = size_t(avail);
+                    } else {
+                        seg = 1;
+                    }
+                }
+                if (!anyStarted) break;
+                // Step 2: render [off, off + seg) for every started player.
+                double* segL = stereo ? (mixL + off) : nullptr;
+                double* segR = stereo ? (mixR + off) : nullptr;
+                for (size_t a = 0; a < activeCount; ++a) {
+                    Player& p = *active[a];
+                    if (p.state != Started) continue;
+                    if (p.midi && p.rate == 100000 && p.rateFraction == 0) {
+                        for (auto& v : p.voices) {
+                            if (v.active) renderVoiceSegment(p, v, seg, segL, segR);
+                        }
+                        p.frame += uint64_t(seg);
+                        if (p.frame >= p.frames && p.remaining == 1) {
+                            p.frame = p.frames; p.rateFraction = 0; p.state = Prefetched; p.voices = {};
+                            if (ends_.size() < 64) ends_.push_back(p.handle);
+                        }
+                    } else if (p.midi) {
+                        // Non-1.0x rate MIDI: seg == 1, preserve exact reference step.
+                        const double pVol = p.volume / 100.0;
+                        double l = 0, r = 0;
+                        for (auto& v : p.voices) if (v.active) {
+                            double sample = voiceSample(p, v);
+                            const auto& channel = p.channels[size_t(v.channel)];
+                            l += sample * channel.panLeft; r += sample * channel.panRight;
+                        }
+                        if (segL) { segL[0] += l * pVol; segR[0] += r * pVol; }
+                        p.rateFraction += p.rate; p.frame += uint64_t(p.rateFraction / 100000); p.rateFraction %= 100000;
+                        while (p.frame > p.frames && (p.remaining == -1 || p.remaining > 1)) {
+                            if (p.remaining > 1) --p.remaining;
+                            uint64_t extra = p.frame - p.frames; int fraction = p.rateFraction;
+                            rewind(p); p.frame = extra; p.rateFraction = fraction;
+                        }
+                        if (p.frame >= p.frames && p.remaining == 1) {
+                            p.frame = p.frames; p.rateFraction = 0; p.state = Prefetched; p.voices = {};
+                            if (ends_.size() < 64) ends_.push_back(p.handle);
+                        }
+                    } else {
+                        // PCM/WAV player: exact per-sample advance across seg samples.
+                        const double pVol = p.volume / 100.0;
+                        const size_t count = p.pcm.size() / size_t(p.pcmChannels);
+                        for (size_t i = 0; i < seg && p.state == Started; ++i) {
+                            while (p.frame >= p.frames) {
+                                if (p.remaining == -1 || p.remaining > 1) {
+                                    if (p.remaining > 1) --p.remaining;
+                                    uint64_t extra = p.frame - p.frames; int fraction = p.rateFraction;
+                                    rewind(p); p.frame = extra; p.rateFraction = fraction;
+                                } else {
+                                    p.frame = p.frames; p.rateFraction = 0; p.state = Prefetched; p.voices = {};
+                                    if (ends_.size() < 64) ends_.push_back(p.handle);
+                                    break;
+                                }
+                            }
+                            if (p.state != Started) break;
+                            if (segL) {
+                                uint64_t pos = p.frame * p.pcmRate;
+                                size_t index = size_t(pos / SampleRate);
+                                double fraction = double(pos % SampleRate) / SampleRate;
+                                if (p.rateFraction) {
+                                    fraction += double(p.rateFraction) * p.pcmRate / (100000.0 * SampleRate);
+                                    index += size_t(fraction);
+                                    fraction -= size_t(fraction);
+                                }
+                                size_t next = std::min(index + 1, count - 1);
+                                index = std::min(index, count - 1);
+                                double l = (p.pcm[index * size_t(p.pcmChannels)] * (1 - fraction) + p.pcm[next * size_t(p.pcmChannels)] * fraction) / 32768.0;
+                                double r = p.pcmChannels == 2
+                                    ? (p.pcm[index * 2 + 1] * (1 - fraction) + p.pcm[next * 2 + 1] * fraction) / 32768.0
+                                    : l;
+                                segL[i] += l * pVol;
+                                segR[i] += r * pVol;
+                            }
+                            p.rateFraction += p.rate; p.frame += uint64_t(p.rateFraction / 100000); p.rateFraction %= 100000;
+                            while (p.frame > p.frames && (p.remaining == -1 || p.remaining > 1)) {
+                                if (p.remaining > 1) --p.remaining;
+                                uint64_t extra = p.frame - p.frames; int fraction = p.rateFraction;
+                                rewind(p); p.frame = extra; p.rateFraction = fraction;
+                            }
+                            if (p.frame >= p.frames && p.remaining == 1) {
+                                p.frame = p.frames; p.rateFraction = 0; p.state = Prefetched; p.voices = {};
+                                if (ends_.size() < 64) ends_.push_back(p.handle);
+                            }
+                        }
+                    }
+                }
+                off += seg;
+            }
+            if (stereo) {
+                int16_t* dst = stereo + base * 2;
+                for (size_t i = 0; i < chunk; ++i) {
+                    dst[i * 2] = quantizeFast(mixL[i]);
+                    dst[i * 2 + 1] = quantizeFast(mixR[i]);
+                }
+            }
+        }
+    }
 public:
-    Engine() {constexpr double pi=3.14159265358979323846;for(size_t i=0;i<sine_.size();++i)sine_[i]=std::sin(2*pi*i/sine_.size());for(size_t i=0;i<frequencies_.size();++i)frequencies_[i]=440*std::pow(2.0,(double(i)-69)/12);}
-    void setDecoder(Decoder decoder){decoder_=decoder;}
+    Engine() {
+        constexpr double pi=3.14159265358979323846;
+        for(size_t i=0;i<sine_.size();++i)sine_[i]=std::sin(2*pi*i/sine_.size());
+        for(size_t i=0;i<frequencies_.size();++i)frequencies_[i]=440*std::pow(2.0,(double(i)-69)/12);
+        decayStepDrum_ = std::exp(-15.0 / double(SampleRate));
+        decayStepProg16_ = std::exp(-2.0 / double(SampleRate));
+        decayStepOther_ = std::exp(-0.25 / double(SampleRate));
+        prog16TailStep_ = std::exp(-0.8 / double(SampleRate));
+        kickFreqStep_ = std::exp(-30.0 / double(SampleRate));
+    }
+    void setFastSynth(bool enabled) { LockGuard lk(this); fastSynth_ = enabled; }
+    bool fastSynth() const { LockGuard lk(this); return fastSynth_; }
+    void setDecoder(Decoder decoder){ LockGuard lk(this); decoder_=decoder; }
+    void attachLock(LockFn lockFn, LockFn unlockFn, void* ctx) noexcept {
+        lockFn_ = lockFn; unlockFn_ = unlockFn; lockCtx_ = ctx;
+        syncAtomicsLocked();
+    }
     int load(const std::vector<uint8_t>& bytes,const std::string& type,std::string& error) {
-        error.clear();if(bytes.size()>MaxBytes){error="audio resource exceeds 8 MiB";return 0;}Player* slot=nullptr;for(auto& p:players_)if(!p.handle){slot=&p;break;}
-        if(!slot){error="audio player limit exceeded";return 0;}Player parsed;
+        error.clear();if(bytes.size()>MaxBytes){error="audio resource exceeds 8 MiB";return 0;}
+        Decoder dec=nullptr;
+        { LockGuard lk(this); dec=decoder_;
+          bool hasSlot=false; for(const auto& p:players_)if(!p.handle){hasSlot=true;break;}
+          if(!hasSlot){error="audio player limit exceeded";return 0;}
+        }
+        Player parsed;
         bool ok=false;if(type=="audio/x-nokia-ota"){
             std::vector<uint8_t> smf;ok=nokia_ott236::convert(bytes,smf,error)&&parseMidi(smf,parsed,error);
         }else if(bytes.size()>=4&&!std::memcmp(bytes.data(),"MThd",4))ok=parseMidi(bytes,parsed,error);
         else if(bytes.size()>=12&&!std::memcmp(bytes.data(),"RIFF",4)&&!std::memcmp(&bytes[8],"WAVE",4))ok=parseWav(bytes,parsed,error);
-        else if(decoder_){ok=decoder_(bytes,type,parsed.pcm,parsed.pcmRate,parsed.pcmChannels,error);
+        else if(dec){ok=dec(bytes,type,parsed.pcm,parsed.pcmRate,parsed.pcmChannels,error);
             if(ok&&(parsed.pcmChannels==1||parsed.pcmChannels==2)&&parsed.pcmRate>=1000&&parsed.pcmRate<=192000&&parsed.pcm.size()%size_t(parsed.pcmChannels)==0)
                 parsed.frames=(uint64_t(parsed.pcm.size()/size_t(parsed.pcmChannels))*SampleRate+parsed.pcmRate-1)/parsed.pcmRate;
             else ok=false;
             if(!parsed.frames||parsed.frames>MaxFrames)ok=false;
         } else {error="unsupported audio magic ("+type+")";return 0;}
-        if(!ok&&decoder_&&error=="only PCM WAV is supported"){
-            parsed=Player{};ok=decoder_(bytes,type,parsed.pcm,parsed.pcmRate,parsed.pcmChannels,error);
+        if(!ok&&dec&&error=="only PCM WAV is supported"){
+            parsed=Player{};ok=dec(bytes,type,parsed.pcm,parsed.pcmRate,parsed.pcmChannels,error);
             if(ok&&(parsed.pcmChannels==1||parsed.pcmChannels==2)&&parsed.pcmRate>=1000&&parsed.pcmRate<=192000&&parsed.pcm.size()%size_t(parsed.pcmChannels)==0)
                 parsed.frames=(uint64_t(parsed.pcm.size()/size_t(parsed.pcmChannels))*SampleRate+parsed.pcmRate-1)/parsed.pcmRate;
             else ok=false;
@@ -210,30 +648,36 @@ public:
         }
         if(!ok)return 0;
         parsed.bytes=parsed.pcm.capacity()*sizeof(int16_t)+parsed.events.capacity()*sizeof(Event);
+        LockGuard lk(this);
+        Player* slot=nullptr;for(auto& p:players_)if(!p.handle){slot=&p;break;}
+        if(!slot){error="audio player limit exceeded";return 0;}
         if(parsed.bytes>MaxTotalBytes-totalBytes_){error="audio memory budget exceeded";return 0;}
         if(nextHandle_==std::numeric_limits<int>::max()){error="audio handle space exhausted";return 0;}
-        parsed.handle=nextHandle_++;totalBytes_+=parsed.bytes;*slot=std::move(parsed);return slot->handle;
+        parsed.handle=nextHandle_++;totalBytes_+=parsed.bytes;*slot=std::move(parsed);
+        syncAtomicsLocked();
+        return slot->handle;
     }
-    bool start(int h) {auto* p=player(h);if(!p)return false;if(p->state==Started)return true;if(p->frame>=p->frames)rewind(*p);p->remaining=p->loops;p->state=Started;clearEnd(h);return true;}
-    bool stop(int h) {auto* p=player(h);if(!p)return false;p->state=Prefetched;return true;}
-    bool close(int h) {auto* p=player(h);if(!p)return false;totalBytes_-=p->bytes;*p=Player{};clearEnd(h);return true;}
-    int64_t seek(int h,int64_t us) {auto* p=player(h);if(!p)return -1;uint64_t f=us<=0?0:uint64_t(us/1000000)*SampleRate+uint64_t(us%1000000)*SampleRate/1000000;seekInternal(*p,std::min(f,p->frames));clearEnd(h);return time(h);}
-    int64_t time(int h) const {auto* p=player(h);return p?int64_t(p->frame*1000000/SampleRate):-1;}
-    int64_t duration(int h) const {auto* p=player(h);return p?int64_t(p->frames*1000000/SampleRate):-1;}
-    int volume(int h,int level) {auto* p=player(h);if(!p)return -1;p->volume=std::max(0,std::min(100,level));return p->volume;}
-    int volume(int h) const {auto* p=player(h);return p?p->volume:-1;}
-    int rate(int h,int value) {auto* p=player(h);if(!p)return -1;p->rate=std::max(50000,std::min(200000,value));return p->rate;}
-    int rate(int h) const {auto* p=player(h);return p?p->rate:-1;}
-    bool loop(int h,int count) {auto* p=player(h);if(!p||count==0||count< -1)return false;p->loops=count;p->remaining=count;return true;}
-    int state(int h) const {auto* p=player(h);return p?p->state:Closed;}
-    void pause(bool value) {paused_=value;}
-    size_t loadedPlayers() const {size_t n=0;for(const auto& p:players_)if(p.handle)++n;return n;}
-    size_t activePlayers() const {size_t n=0;for(const auto& p:players_)if(p.handle && p.state==Started)++n;return n;}
-    bool paused() const {return paused_;}
-    bool pendingEnds() const {return !ends_.empty();}
+    bool start(int h) {LockGuard lk(this);auto* p=player(h);if(!p)return false;if(p->state==Started)return true;if(p->frame>=p->frames)rewind(*p);p->remaining=p->loops;p->state=Started;clearEnd(h);syncAtomicsLocked();return true;}
+    bool stop(int h) {LockGuard lk(this);auto* p=player(h);if(!p)return false;p->state=Prefetched;syncAtomicsLocked();return true;}
+    bool close(int h) {LockGuard lk(this);auto* p=player(h);if(!p)return false;totalBytes_-=p->bytes;*p=Player{};clearEnd(h);syncAtomicsLocked();return true;}
+    int64_t seek(int h,int64_t us) {LockGuard lk(this);auto* p=player(h);if(!p)return -1;uint64_t f=us<=0?0:uint64_t(us/1000000)*SampleRate+uint64_t(us%1000000)*SampleRate/1000000;seekInternal(*p,std::min(f,p->frames));clearEnd(h);syncAtomicsLocked();return int64_t(p->frame*1000000/SampleRate);}
+    int64_t time(int h) const {LockGuard lk(this);auto* p=player(h);return p?int64_t(p->frame*1000000/SampleRate):-1;}
+    int64_t duration(int h) const {LockGuard lk(this);auto* p=player(h);return p?int64_t(p->frames*1000000/SampleRate):-1;}
+    int volume(int h,int level) {LockGuard lk(this);auto* p=player(h);if(!p)return -1;p->volume=std::max(0,std::min(100,level));return p->volume;}
+    int volume(int h) const {LockGuard lk(this);auto* p=player(h);return p?p->volume:-1;}
+    int rate(int h,int value) {LockGuard lk(this);auto* p=player(h);if(!p)return -1;p->rate=std::max(50000,std::min(200000,value));return p->rate;}
+    int rate(int h) const {LockGuard lk(this);auto* p=player(h);return p?p->rate:-1;}
+    bool loop(int h,int count) {LockGuard lk(this);auto* p=player(h);if(!p||count==0||count< -1)return false;p->loops=count;p->remaining=count;return true;}
+    int state(int h) const {LockGuard lk(this);auto* p=player(h);return p?p->state:Closed;}
+    void pause(bool value) {LockGuard lk(this);paused_=value;syncAtomicsLocked();}
+    size_t loadedPlayers() const {return size_t(loadedAtomic_.load(std::memory_order_acquire));}
+    size_t activePlayers() const {return size_t(activeAtomic_.load(std::memory_order_acquire));}
+    bool paused() const {return pausedAtomic_.load(std::memory_order_acquire);}
+    bool pendingEnds() const {return hasEndsAtomic_.load(std::memory_order_acquire);}
     // P7.3 (read-only helper): render(n) can append to ends_ only if n >= this value. Conservative: every started
     // non-infinite player counts from its current frame to its end, ignoring extra loops.
     uint64_t endHeadroom() const {
+        LockGuard lk(this);
         if(paused_)return std::numeric_limits<uint64_t>::max();
         uint64_t h=std::numeric_limits<uint64_t>::max();
         for(const auto& p:players_)if(p.handle&&p.state==Started&&p.remaining!=-1) {
@@ -243,14 +687,19 @@ public:
         return h;
     }
     // P7.3-r2 (read-only): render() would only zero-fill and change no state.
-    bool idle() const {if(paused_)return true;for(const auto& p:players_)if(p.handle&&p.state==Started)return false;return true;}
-    bool pollEnd(int& h) {if(ends_.empty())return false;h=ends_.front();ends_.pop_front();return true;}
-    void reset() {for(auto& p:players_)p=Player{};totalBytes_=0;ends_.clear();paused_=false;}
+    bool idle() const {return pausedAtomic_.load(std::memory_order_acquire)||activeAtomic_.load(std::memory_order_acquire)==0;}
+    bool pollEnd(int& h) {LockGuard lk(this);if(ends_.empty())return false;h=ends_.front();ends_.pop_front();hasEndsAtomic_.store(!ends_.empty(),std::memory_order_release);return true;}
+    void reset() {LockGuard lk(this);for(auto& p:players_)p=Player{};totalBytes_=0;ends_.clear();paused_=false;syncAtomicsLocked();}
     int playTone(int note,int durationMs,int level) {
         if(note<0||note>127||durationMs<1||durationMs>60000)return 0;
+        LockGuard lk(this);
         Player* slot=nullptr;for(auto& p:players_)if(!p.handle){slot=&p;break;}if(!slot||nextHandle_==std::numeric_limits<int>::max())return 0;
         Player p;p.handle=nextHandle_++;p.midi=true;p.frames=uint64_t(durationMs)*SampleRate/1000;p.volume=std::max(0,std::min(100,level));
-        Event on;on.status=0x90;on.a=uint8_t(note);on.b=100;p.events.push_back(on);Event off;off.at=p.frames;off.status=0x80;off.a=uint8_t(note);p.events.push_back(off);p.bytes=p.events.size()*sizeof(Event);if(p.bytes>MaxTotalBytes-totalBytes_)return 0;totalBytes_+=p.bytes;*slot=std::move(p);start(slot->handle);return slot->handle;
+        Event on;on.status=0x90;on.a=uint8_t(note);on.b=100;p.events.push_back(on);Event off;off.at=p.frames;off.status=0x80;off.a=uint8_t(note);p.events.push_back(off);p.bytes=p.events.size()*sizeof(Event);if(p.bytes>MaxTotalBytes-totalBytes_)return 0;totalBytes_+=p.bytes;
+        p.remaining=p.loops;p.state=Started;
+        *slot=std::move(p);
+        syncAtomicsLocked();
+        return slot->handle;
     }
     // Instant save keeps the decoded player, not the Java byte[] (that is cleared
     // after realize). Handles stay the same so NativePlayer.handle still matches.
@@ -261,6 +710,7 @@ public:
         std::vector<int16_t> pcm; std::vector<SavedEvent> events;
     };
     std::vector<SavedPlayer> capture() const {
+        LockGuard lk(this);
         std::vector<SavedPlayer> out;
         for (const auto& p : players_) {
             if (!p.handle) continue;
@@ -274,6 +724,7 @@ public:
         return out;
     }
     int restore(const std::vector<SavedPlayer>& saved) {
+        LockGuard lk(this);
         int restored = 0;
         for (const auto& s : saved) {
             if (s.handle <= 0 || s.events.size() > MaxEvents) continue;
@@ -304,6 +755,7 @@ public:
             ++restored;
         }
         paused_ = false;
+        syncAtomicsLocked();
         return restored;
     }
     // Destination always has 2*frames samples. Null destination advances silently.
@@ -311,37 +763,21 @@ public:
         P7_SCOPE(AudioMix);
         if(frames>std::numeric_limits<size_t>::max()/2)return;
         if(stereo)std::fill(stereo,stereo+frames*2,int16_t(0));
+        LockGuard lk(this);
         if(paused_)return;
         std::array<Player*,MaxHandles> active{};size_t activeCount=0;
         for(auto& p:players_)if(p.handle&&p.state==Started)active[activeCount++]=&p;
         if(!activeCount)return;
-        for(size_t f=0;f<frames;++f) {
-            double left=0,right=0;
-            for(size_t a=0;a<activeCount;++a) {
-                Player& p=*active[a];if(p.state!=Started)continue;
-                while(p.frame>=p.frames) {if(p.remaining==-1||p.remaining>1){if(p.remaining>1)--p.remaining;uint64_t extra=p.frame-p.frames;int fraction=p.rateFraction;rewind(p);p.frame=extra;p.rateFraction=fraction;}else {p.frame=p.frames;p.rateFraction=0;p.state=Prefetched;p.voices={};if(ends_.size()<64)ends_.push_back(p.handle);break;}}
-                if(p.state!=Started)continue;
-                double l=0,r=0;
-                if(p.midi) {while(p.cursor<p.events.size()&&p.events[p.cursor].at<=p.frame)dispatch(p,p.events[p.cursor++]);
-                    for(auto& v:p.voices)if(v.active) {double sample=voiceSample(p,v);const auto& channel=p.channels[size_t(v.channel)];l+=sample*channel.panLeft;r+=sample*channel.panRight;}}
-                else {uint64_t pos=p.frame*p.pcmRate;size_t index=size_t(pos/SampleRate);double fraction=double(pos%SampleRate)/SampleRate;
-                    if(p.rateFraction){fraction+=double(p.rateFraction)*p.pcmRate/(100000.0*SampleRate);index+=size_t(fraction);fraction-=size_t(fraction);}
-                    size_t count=p.pcm.size()/size_t(p.pcmChannels);size_t next=std::min(index+1,count-1);index=std::min(index,count-1);
-                    l=(p.pcm[index*size_t(p.pcmChannels)]*(1-fraction)+p.pcm[next*size_t(p.pcmChannels)]*fraction)/32768.0;
-                    if(p.pcmChannels==2)r=(p.pcm[index*2+1]*(1-fraction)+p.pcm[next*2+1]*fraction)/32768.0;else r=l;}
-                left+=l*(p.volume/100.0);right+=r*(p.volume/100.0);
-                p.rateFraction+=p.rate;p.frame+=uint64_t(p.rateFraction/100000);p.rateFraction%=100000;
-                // A >1x step may consume the last frame of more than one short loop.
-                while(p.frame>p.frames && (p.remaining==-1 || p.remaining>1)) {
-                    if(p.remaining>1)--p.remaining;
-                    uint64_t extra=p.frame-p.frames;int fraction=p.rateFraction;
-                    rewind(p);p.frame=extra;p.rateFraction=fraction;
-                }
-                if(p.frame>=p.frames&&p.remaining==1){p.frame=p.frames;p.rateFraction=0;p.state=Prefetched;p.voices={};if(ends_.size()<64)ends_.push_back(p.handle);}
-            }
-            if(stereo){stereo[f*2]=quantize(left);stereo[f*2+1]=quantize(right);}
-        }
+        if(fastSynth_)renderFast(stereo,frames,active.data(),activeCount);
+        else renderReference(stereo,frames,active.data(),activeCount);
+        syncAtomicsLocked();
+    }
+    // Worker-thread entry point: routes P7 timing to slot 1 so main thread slot 0 never races.
+    void renderAsync(int16_t* stereo, size_t frames) {
+        p7::bind_audio_thread();
+        render(stereo, frames);
     }
 };
 } // namespace j2me_audio
+#define J2ME_AUDIO_ENGINE_HAS_ASYNC_LOCK 1
 #endif

@@ -1,0 +1,19 @@
+PiJava Vita application resources
+
+The generator, procedural background, startup layout and LiveArea template
+were created for PiJava and are licensed under GPL-3.0-or-later. See ../../LICENSE.
+No j2vita source code or artwork was copied.
+
+The logo artwork in icon0.png and startup.png is a derivative of the existing
+maintainer-supplied assets/icon.png. Its source composition is retained in
+assets/app-logo.png; provenance and trademark limitations are described in
+assets/LOGO.md. These derivatives do not grant additional trademark rights.
+The source logo remains governed by the project's existing licensing terms.
+
+Regeneration: python3 -B assets/vita/generate.py
+Input: assets/icon.png (the existing 256x256 RGB application icon).
+Output: icon0.png (128x128), livearea/contents/bg.png (840x500), and
+livearea/contents/startup.png (280x158). All three use opaque noninterlaced
+8-bit indexed adaptive-palette PNGs (no tRNS) filling their full Vita dimensions
+while preserving the native PiJava logo style. Only Python standard-library
+modules are needed. The output has no timestamps, external fonts, or downloaded artwork.

@@ -136,8 +136,19 @@ static SavFrame sav_frame(const Frame& fr) {
     return s;
 }
 static bool save_clock_frozen() { const auto& c = VMS_EXEC(g_save_clock); return c.valid && c.exec_epoch == c.anchor_epoch; }
-static int64_t save_now_ms() { return save_clock_frozen() ? VMS_EXEC(g_save_clock).ms : monotonic_ms(); }
-static int64_t save_now_us() { return save_clock_frozen() ? VMS_EXEC(g_save_clock).us : paint_clock_us(); }
+static int64_t save_now_ms() {
+#if J2ME_HOST_VITA
+    // A native pause stops Java time; snapshots must not count time in the menu.
+    if(VMS_PLAT(g_host_frozen236))return VMS_PLAT(g_host_freeze_started236)/1000;
+#endif
+    return save_clock_frozen() ? VMS_EXEC(g_save_clock).ms : monotonic_ms();
+}
+static int64_t save_now_us() {
+#if J2ME_HOST_VITA
+    if(VMS_PLAT(g_host_frozen236))return VMS_PLAT(g_host_freeze_started236);
+#endif
+    return save_clock_frozen() ? VMS_EXEC(g_save_clock).us : paint_clock_us();
+}
 static SavThread sav_thread(const JavaThreadContext& t) {
     SavThread s;
     s.ref = t.ref; s.state = int(t.state);
@@ -334,8 +345,13 @@ static bool decode_state(const std::string& bytes, SavState& s) {
     BinR r{reinterpret_cast<const uint8_t*>(bytes.data()) + 4, reinterpret_cast<const uint8_t*>(bytes.data()) + bytes.size()};
     s.jar = r.str();
     if(version>=4) {s.game_millis=r.i64();s.clock_scale=double(r.i64())/1000000; if(s.game_millis<0 || s.game_millis>INT64_MAX/1000 || s.clock_scale<1 || s.clock_scale>16)r.ok=false;}
-    uint32_t nheap = r.count(2000000, version >= 3 ? 41 : 37);
-    if (nheap > 2000000) return false;
+#if defined(J2ME_HOST_VITA)
+    constexpr uint32_t kMaxHeapDecode = 500000;
+#else
+    constexpr uint32_t kMaxHeapDecode = 2000000;
+#endif
+    uint32_t nheap = r.count(kMaxHeapDecode, version >= 3 ? 41 : 37);
+    if (!r.ok || nheap > kMaxHeapDecode) return false;
     s.heap.resize(nheap);
     for (uint32_t i = 0; i < nheap && r.ok; ++i) {
         auto& o = s.heap[i];
@@ -395,9 +411,9 @@ static bool decode_state(const std::string& bytes, SavState& s) {
                 p.pcm.resize(pcm.size() / 2);
                 if (!p.pcm.empty()) std::memcpy(p.pcm.data(), pcm.data(), pcm.size());
             }
-            uint32_t ne = r.u32();
-            if (ne > 100000) r.ok = false;
-            p.events.reserve(std::min<uint32_t>(ne, 100000));
+            uint32_t ne = r.count(100000, 19);
+            if (!r.ok) break;
+            p.events.reserve(ne);
             for (uint32_t k = 0; k < ne && r.ok; ++k) {
                 j2me_audio::Engine::SavedEvent e;
                 e.at = uint64_t(r.i64()); e.order = r.u32(); e.tempo = r.u32(); e.status = r.u8(); e.a = r.u8(); e.b = r.u8();
@@ -437,11 +453,17 @@ struct SavPreflightScope {
     int alloc_since = VMS_HEAP(g_alloc_since);
     SavPreflightScope() {
         VMS_CL(g_classes).swap(classes); VMS_CL(g_class_index).swap(class_index);
+#ifdef J2ME_P2_SITE_LIFETIME_OBSERVER
+        p2_site_heap_replaced();
+#endif
         VMS_HEAP(g_heap).swap(heap); VMS_HEAP(g_free).swap(free_list); resver::bump_epoch(); p7::pool().epoch_clear(resver::g_epoch);
         VMS_HEAP(g_heap).emplace_back();
     }
     ~SavPreflightScope() {
         VMS_CL(g_classes).swap(classes); VMS_CL(g_class_index).swap(class_index);
+#ifdef J2ME_P2_SITE_LIFETIME_OBSERVER
+        p2_site_heap_replaced();
+#endif
         VMS_HEAP(g_heap).swap(heap); VMS_HEAP(g_free).swap(free_list); resver::bump_epoch(); p7::pool().epoch_clear(resver::g_epoch);
         VMS_HEAP(g_alloc_since) = alloc_since;
     }
@@ -716,6 +738,11 @@ static bool apply_state(const SavState& s,bool use_saved_size=false) {
     VMS_EXEC(g_execution_profile).reset();VMS_HEAP(g_frame_buffer_pool).clear();
     VMS_HEAP(g_gc_mark_scratch).clear();VMS_HEAP(g_gc_work_scratch).clear();
     VMS_CL(g_classes).clear(); VMS_CL(g_class_index).clear();
+    m3g_field_cache::clear();
+    m3g_span239::clear_unit_cache();
+#ifdef J2ME_P2_SITE_LIFETIME_OBSERVER
+    p2_site_heap_replaced();
+#endif
     VMS_HEAP(g_heap).assign(1, Obj{}); VMS_HEAP(g_free).clear(); resver::bump_epoch(); p7::pool().epoch_clear(resver::g_epoch); // P2.5 restore
     VMS_RS(g_gfx_color).clear(); VMS_RS(g_gfx_target).clear(); VMS_RS(g_gfx_tx).clear(); VMS_RS(g_gfx_ty).clear(); VMS_RS(g_clip).clear(); VMS_RS(g_offscreen).clear();
     VMS_RS(g_current) = VMS_RS(g_display) = VMS_EXEC(g_midlet) = VMS_RS(g_shown) = VMS_RS(g_alert_return) = 0;
@@ -728,6 +755,11 @@ static bool apply_state(const SavState& s,bool use_saved_size=false) {
         size_t n = std::min(c.statics.size(), sc.statics.size());
         for (size_t i = 0; i < n; ++i) c.statics[i] = unsav_value(sc.statics[i]);
     }
+#ifdef J2ME_P2_SITE_LIFETIME_OBSERVER
+    // Class preparation can publish temporary generation-0 slots; clear them
+    // BEFORE the final assignment, even if reconstruction later returns false.
+    p2_site_heap_replaced();
+#endif
     VMS_HEAP(g_heap).assign(s.heap.size(), Obj{});
     for (size_t i = 0; i < s.heap.size(); ++i) {
         const SavObj& src = s.heap[i];
@@ -747,6 +779,7 @@ static bool apply_state(const SavState& s,bool use_saved_size=false) {
         if (!o.pixels.empty()) { o.image_layout_version = o.image_content_version = resver::tick(); ++resver::g_stats.image_layout; }
     }
     VMS_HEAP(g_free) = s.free_list;
+    VMS_HEAP(g_gc_last_live) = int(VMS_HEAP(g_heap).size() > VMS_HEAP(g_free).size() + 1u ? VMS_HEAP(g_heap).size() - VMS_HEAP(g_free).size() - 1u : 0u);
     // Class preparation can create temporary literal roots before replacing
     // the heap. New J2S5 snapshots restore the ordinary saved static array;
     // legacy J2S5 has no such class and must not retain a temporary heap handle.
@@ -771,15 +804,16 @@ static bool apply_state(const SavState& s,bool use_saved_size=false) {
         Monitor mon; mon.owner = thread_at(m.owner); mon.depth = m.depth;
         for (int id : m.waiters) if (auto* t = thread_at(id)) mon.waiters.push_back(t);
         VMS_EXEC(g_monitors)[m.ref] = std::move(mon);
+        obj_mark_aux(m.ref, Obj::AuxMonitor);
     }
     VMS_CL(g_class_objects).clear();
     for (auto& kv : s.class_objects) VMS_CL(g_class_objects)[kv.first] = kv.second;
-    for (auto& kv : s.gfx_color) VMS_RS(g_gfx_color)[kv.first] = kv.second;
-    for (auto& kv : s.gfx_target) VMS_RS(g_gfx_target)[kv.first] = kv.second;
-    for (auto& kv : s.gfx_tx) VMS_RS(g_gfx_tx)[kv.first] = kv.second;
-    for (auto& kv : s.gfx_ty) VMS_RS(g_gfx_ty)[kv.first] = kv.second;
-    for (auto& kv : s.offscreen) VMS_RS(g_offscreen)[kv.first] = kv.second;
-    for (auto& c : s.clips) VMS_RS(g_clip)[c.ref] = Clip{c.x, c.y, c.w, c.h, c.on};
+    for (auto& kv : s.gfx_color) { VMS_RS(g_gfx_color)[kv.first] = kv.second; obj_mark_aux(kv.first, Obj::AuxGfxState); }
+    for (auto& kv : s.gfx_target) { VMS_RS(g_gfx_target)[kv.first] = kv.second; obj_mark_aux(kv.first, Obj::AuxGfxTarget); }
+    for (auto& kv : s.gfx_tx) { VMS_RS(g_gfx_tx)[kv.first] = kv.second; obj_mark_aux(kv.first, Obj::AuxGfxState); }
+    for (auto& kv : s.gfx_ty) { VMS_RS(g_gfx_ty)[kv.first] = kv.second; obj_mark_aux(kv.first, Obj::AuxGfxState); }
+    for (auto& kv : s.offscreen) { VMS_RS(g_offscreen)[kv.first] = kv.second; obj_mark_aux(kv.first, Obj::AuxOffscreen); }
+    for (auto& c : s.clips) { VMS_RS(g_clip)[c.ref] = Clip{c.x, c.y, c.w, c.h, c.on}; obj_mark_aux(c.ref, Obj::AuxGfxState); }
     VMS_EXEC(g_midlet) = s.midlet; VMS_RS(g_current) = s.current; VMS_RS(g_display) = s.display; VMS_RS(g_shown) = s.shown; VMS_RS(g_alert_return) = s.alert_return;
     const int64_t now = VMS_EXEC(g_save_clock).ms;
     VMS_RS(g_alert_deadline) = s.has_alert ? (s.alert_deadline_delta > INT64_MAX - now ? INT64_MAX : now + s.alert_deadline_delta) : 0;
@@ -822,6 +856,9 @@ static bool apply_state(const SavState& s,bool use_saved_size=false) {
     audio_suspend(false);
     log_line("SAVE audio players=" + std::to_string(s.audio.size()) + " restored=" + std::to_string(audio_restored) +
              " loaded=" + std::to_string(VMS_PLAT(g_audio).loadedPlayers()) + " started=" + std::to_string(VMS_PLAT(g_audio).activePlayers()));
+#ifdef J2ME_P2_ALLOCATION_PROBE_OBSERVER
+    p2_probe_heap_replaced(); // final restored heap is baseline, never newborn
+#endif
     reset_runtime_stats();
     return VMS_EXEC(g_midlet) > 0 && VMS_RS(g_current) > 0;
 }
@@ -832,8 +869,9 @@ J2ME_ISP_DECL_LAUNCHED_PATH
 // as before. Refusing would change what the user sees (no file, a failure note on the Y sheet), so it is held
 // until the user rules on it (see docs/P2.2-S5S7-SELFCHECK-CN.md).
 // (snapshot_freezable / SnapshotCheckStats live in src/p2s5_rootscope.inc so desktop builds report them too.)
-static bool save_instant_state(const std::string& jar) {
+static bool save_instant_state_impl(const std::string& jar) {
     if(r4::state.active){log_line("R4 save unsupported before I/O");return false;}
+    j2me_rms_fast_cache::flush_all();
     p7::pool().drain(); // P7.2: workers quiesced before J2S5 capture
     if (jar.empty() || VMS_EXEC(g_midlet) <= 0) return false;
     S0_HOOK(s0_assert_snapshot_safe());
@@ -858,6 +896,13 @@ static bool save_instant_state(const std::string& jar) {
     p8_count_summary("save", false); // P8.2: HOME/close may follow; window stays open (cumulative)
     log_drain(); // P8.7: durable log caught up before HOME/kill
     return true;
+}
+static bool save_instant_state(const std::string& jar) {
+    const int64_t diag_t0=diag_probe::enabled()?diag_probe::now_us():0;
+    diag_probe::set_phase(diag_probe::PhaseHost);
+    const bool ok=save_instant_state_impl(jar);
+    if(diag_t0)log_line("VPHASE name=instant_save ms="+std::to_string((diag_probe::now_us()-diag_t0)/1000)+" ok="+(ok?"1":"0"));
+    return ok;
 }
 // P2.2 (user ruling 2026-10-13): the Y-sheet save must snapshot with audio paused.
 // Audio has no separate thread: the sink is pumped from this main loop, and on Switch
@@ -888,7 +933,7 @@ static bool delete_instant_state(const std::string& jar) {
     log_line("SAVE delete path=" + path);
     return true;
 }
-static bool restore_instant_state(const std::string& jar, const std::string& expected_identity = "") {
+static bool restore_instant_state_impl(const std::string& jar, const std::string& expected_identity) {
     if(r4::state.active){log_line("R4 restore unsupported before I/O");return false;}
     p7::pool().drain(); // P7.2: workers quiesced before J2S5 restore
     std::string bytes;
@@ -927,4 +972,12 @@ static bool restore_instant_state(const std::string& jar, const std::string& exp
     { auto& c = VMS_EXEC(g_save_clock); c.anchor_epoch = c.exec_epoch; c.valid = true; }  // logical time stands still until the VM executes
     p8_caught_reset(); p8_count_open_continue(); // P8.2: continue sessions get a P7COUNT window too
     return true;
+}
+
+static bool restore_instant_state(const std::string& jar, const std::string& expected_identity = "") {
+    const int64_t diag_t0=diag_probe::enabled()?diag_probe::now_us():0;
+    diag_probe::set_phase(diag_probe::PhaseHost);
+    const bool ok=restore_instant_state_impl(jar,expected_identity);
+    if(diag_t0)log_line("VPHASE name=instant_restore ms="+std::to_string((diag_probe::now_us()-diag_t0)/1000)+" ok="+(ok?"1":"0"));
+    return ok;
 }

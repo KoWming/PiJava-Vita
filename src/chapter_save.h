@@ -109,7 +109,9 @@ inline bool copy_store(const Store& store,const std::string& target) {
     ok=ok && !std::ferror(in) && bytes==store.bytes;
     if(std::fclose(in)!=0)ok=false;
     if(std::fflush(out)!=0)ok=false;
-    if(ok && fsync(fileno(out))!=0)ok=false;
+#if !defined(_WIN32)
+    if(ok && fsync(fileno(out))!=0 && errno!=EINVAL && errno!=ENOSYS && errno!=EROFS)ok=false;
+#endif
     if(std::fclose(out)!=0)ok=false;
     return ok && j2me_rms::valid_snapshot(target) && jar_identity(target)==source_hash.finish();
 }

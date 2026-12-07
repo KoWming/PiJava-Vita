@@ -6,14 +6,26 @@
  */
 #include "host_platform.h"
 #include "host_paths.h"
+#include "bridge_top_table.h"
+#include "op_hist_table.h"
 #if defined(J2ME_HOST_VITA)
 // Vita service layer; both headers are self-contained and pull their own deps.
 #include "vita/vita_audio.h"
 #include "vita/vita_present.h"
 #include "vita/frame_delivery.h"
+#include "vita/realtime_policy.h"
+#include <psp2/kernel/clib.h>
+static uint64_t g_vita_log_drain_failures=0;
 static VitaFrameDelivery g_vita_delivery;
+static vita_realtime::Policy g_vita_realtime;
+static vita_realtime::DiagnosticBudget g_vita_diagnostic_budget;
 #endif
 #include "optimization_config.h"
+#include "diag_probe.h"
+#include "p2_allocation_probe.h"
+#include "p2_multiarray_census.h"
+#include "p2_site_lifetime.h"
+#define J2ME_P2_SITE_LIFETIME_OBSERVER 1
 #include "p7_worker.h"
 #include "p7_audio.h"
 #include "p7_gc.h"
@@ -124,6 +136,11 @@ enum class MidletState { Empty, Active, Paused, Destroyed };
  VMS_PLAT_ACCESSOR(g_presenter, j2me_present_vita::Presenter)
 #endif
 static void audio_pump();
+static inline void audio_notify_activity();
+#if defined(J2ME_HOST_VITA)
+static void audio_refill_boundary();
+static bool vita_diagnostic_step();
+#endif
 static bool p7_pending_ends();
 static bool p7_audio_paused();
 static bool p7_poll_end(int& handle);
@@ -161,7 +178,10 @@ static int64_t paint_clock_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
  VMS_EXEC_ACCESSOR(g_speed_cap, int)
- VMS_EXEC_ACCESSOR(g_poll_calls, uint64_t) VMS_EXEC_ACCESSOR(g_poll_gate_reads, uint64_t) VMS_EXEC_ACCESSOR(g_poll_waits, uint64_t) VMS_EXEC_ACCESSOR(g_poll_wait_us, uint64_t)
+ VMS_EXEC_ACCESSOR(g_poll_calls, uint64_t) VMS_EXEC_ACCESSOR(g_poll_gate_reads, uint64_t) VMS_EXEC_ACCESSOR(g_poll_waits, uint64_t) VMS_EXEC_ACCESSOR(g_poll_wait_us, uint64_t) VMS_EXEC_ACCESSOR(g_sleep_wait_us, uint64_t) VMS_EXEC_ACCESSOR(g_sleep_calls, uint64_t) VMS_EXEC_ACCESSOR(g_bridge_us, uint64_t) VMS_EXEC_ACCESSOR(g_bridge_calls, uint64_t) VMS_EXEC_ACCESSOR(g_bridge_depth, int) VMS_EXEC_ACCESSOR(g_bridge_inpaint_us, uint64_t) VMS_EXEC_ACCESSOR(g_bridge_outpaint_us, uint64_t)
+    VMS_EXEC_ACCESSOR(g_service_us, uint64_t)
+    VMS_EXEC_ACCESSOR(g_service_calls, uint64_t)
+    VMS_EXEC_ACCESSOR(g_paint_sum_us, uint64_t) VMS_EXEC_ACCESSOR(g_bridge_top, bridge_top_table) VMS_EXEC_ACCESSOR(g_timing_on, bool) VMS_EXEC_ACCESSOR(g_invoke_us, uint64_t) VMS_EXEC_ACCESSOR(g_invoke_calls, uint64_t) VMS_EXEC_ACCESSOR(g_invoke_pre_us, uint64_t) VMS_EXEC_ACCESSOR(g_invoke_depth, int) VMS_EXEC_ACCESSOR(g_op_hist, op_hist_table)
  VMS_EXEC_ACCESSOR(g_game_clock, GameClock)
  VMS_EXEC_ACCESSOR(g_game_clock_mode, int)
 // A prompt that polls currentTimeMillis drops keys when one real frame is
@@ -229,6 +249,12 @@ static void p84_note_sleep(int64_t req, int64_t eff) {
 // Array payload only: excludes objects, strings, images and allocator metadata.
  VMS_HEAP_ACCESSOR(g_array_payload_live, uint64_t) VMS_HEAP_ACCESSOR(g_array_payload_peak, uint64_t) VMS_HEAP_ACCESSOR(g_array_alloc_since_gc, uint64_t)
  VMS_HEAP_ACCESSOR(g_gc_array_refs_scanned, uint64_t) VMS_HEAP_ACCESSOR(g_gc_cycles, uint64_t)
+ VMS_HEAP_ACCESSOR(g_gc_last_live, int)
+#if defined(J2ME_HOST_VITA)
+static bool g_adaptive_gc_enabled = true;
+#else
+static bool g_adaptive_gc_enabled = false;
+#endif
  VMS_EXEC_ACCESSOR(g_error, std::string)
 static jmp_buf g_die_jmp;
 static bool g_die_catch = false;
@@ -256,6 +282,10 @@ struct DrawAcc {
 
  VMS_CL_ACCESSOR(g_classes, std::deque<Class>)
  VMS_HEAP_ACCESSOR(g_heap, std::deque<Obj>)
+static inline void obj_mark_aux(int ref, uint8_t flag) {
+    if (ref > 0 && size_t(ref) < VMS_HEAP(g_heap).size())
+        VMS_HEAP(g_heap)[size_t(ref)].aux_flags |= flag;
+}
  VMS_HEAP_ACCESSOR(g_free, std::vector<int>)
  VMS_CL_ACCESSOR(g_class_index, std::unordered_map<std::string, int>)
  VMS_CL_ACCESSOR(g_classpath, std::vector<std::string>)
@@ -422,7 +452,12 @@ static void speed_invalidate_group(JavaThreadContext& owner,bool transient_timeo
 // P8.7: async durable log (see async_log.inc). Main thread enqueues; writer thread flushes in batches.
 #include "async_log.inc"
 static void log_open(const char* path,bool truncate){
-    j2melog::shutdown(); // join previous writer if any (suite relaunch)
+    if(!j2melog::shutdown())return; // Failed join/flush: never reopen storage still owned by the writer.
+#if defined(J2ME_HOST_VITA)
+    g_vita_realtime.configure(j2me_paths::root_entry_stat("realtime-reference.enable")==0,
+        j2me_paths::root_entry_stat("vita-diagnostics.enable")==0);
+    if(g_vita_realtime.full)VMS_EXEC(g_timing_on)=true; // R104: full diagnostics imply window clocks
+#endif
     if(VMS_PLAT(g_log).is_open())VMS_PLAT(g_log).close();
     VMS_PLAT(g_log).clear();
     j2melog::g_path=path; j2melog::g_bytes=0; j2melog::g_shed=0; j2melog::g_shed_reported=0; j2melog::g_drops=0; j2melog::g_drops_reported=0;
@@ -435,6 +470,8 @@ static void log_open(const char* path,bool truncate){
         std::string cfg="LOGASYNC schema=1 sync="+(j2melog::g_sync?std::string("1"):std::string("0"))+" queue_cap="+std::to_string(j2melog::kQueueCap)+" flush=batch_or_1s";
 #ifdef __SWITCH__
         cfg+=" cerr=0 writer_core=2";
+#elif defined(J2ME_HOST_VITA)
+        cfg+=" cerr=0 writer="+std::string(g_vita_realtime.reference?"inline_reference":"native_kernel_requested")+" flush=nonblocking_request lifecycle=bounded_flush_ack reference="+std::to_string(g_vita_realtime.reference?1:0);
 #else
         cfg+=" cerr=1";
 #endif
@@ -442,6 +479,10 @@ static void log_open(const char* path,bool truncate){
         j2melog::write_raw("["+std::to_string(VMS_PLAT(g_boot_ms)?now_ms()-VMS_PLAT(g_boot_ms):0)+"] "+cfg,true);
     }
     j2melog::start_writer();
+#if defined(J2ME_HOST_VITA)
+    const auto startup=j2melog::g_vita_writer.snapshot();
+    sceClibPrintf("PiJava: logger startup native=%d status=%s\n",startup.native_enabled&&!j2melog::g_sync?1:0,j2melog::g_sync?"sync_reference":startup.status);
+#endif
 }
 static void log_line(const std::string& m) {
     const int64_t t0=paint_clock_us();
@@ -465,8 +506,22 @@ static void log_line(const std::string& m) {
     }
     j2melog::g_main_us.fetch_add(uint64_t(std::max<int64_t>(0,paint_clock_us()-t0)),std::memory_order_relaxed);
 }
-static void log_drain(){ j2melog::drain(); }
-static void log_shutdown(){ j2melog::shutdown(); }
+static void log_drain(){
+    const bool ok=j2melog::drain();
+#if defined(J2ME_HOST_VITA)
+    if(!ok){++g_vita_log_drain_failures;sceClibPrintf("PiJava: log drain failed; snapshot status is independent\n");}
+#else
+    (void)ok;
+#endif
+}
+static void log_shutdown(){
+    const bool ok=j2melog::shutdown();
+#if defined(J2ME_HOST_VITA)
+    sceClibPrintf("PiJava: logger shutdown ok=%d\n",ok?1:0);
+#else
+    (void)ok;
+#endif
+}
 // Startup-only breadcrumbs also reach the host debugger independently of SD
 // logging, so a stalled logger cannot hide an audio/JIT/reset boundary.
 static void startup_trace(const char* phase) {
@@ -678,11 +733,23 @@ static const uint8_t* find_cjk(int cp) {
     return nullptr;
 }
 
+static bool p2_probe_active();
+static void p2_probe_epoch();
+static void p2_site_reused(size_t slot);
 static int alloc_slot() {
+    if(p2_probe_active()) { p2_probe_epoch(); p2_alloc::state.attempt(); }
     if (VMS_HEAP(g_free).empty() && VMS_HEAP(g_heap).size() > size_t(Value::max_reference)) die("Java heap handle limit exceeded");
     ++VMS_HEAP(g_alloc_since);
-    if (!VMS_HEAP(g_free).empty()) { int r = VMS_HEAP(g_free).back(); VMS_HEAP(g_free).pop_back(); const uint32_t gen = VMS_HEAP(g_heap)[r].generation; VMS_HEAP(g_heap)[r] = Obj{}; VMS_HEAP(g_heap)[r].generation = gen; return r; }
+    if (!VMS_HEAP(g_free).empty()) {
+        int r = VMS_HEAP(g_free).back();
+        VMS_HEAP(g_free).pop_back();
+        if(p2_site::state.enabled) p2_site_reused(size_t(r));
+        VMS_HEAP(g_heap)[r].recycle_slot(false);
+        if(p2_probe_active()) p2_alloc::state.reserve(true);
+        return r;
+    }
     VMS_HEAP(g_heap).push_back(Obj{});
+    if(p2_probe_active()) p2_alloc::state.reserve(false);
     return (int)VMS_HEAP(g_heap).size() - 1;
 }
 static int alloc_array(const std::string& descriptor, size_t length) {
@@ -695,18 +762,32 @@ static int alloc_array(const std::string& descriptor, size_t length) {
     VMS_HEAP(g_array_payload_live) += bytes;
     VMS_HEAP(g_array_payload_peak) = std::max(VMS_HEAP(g_array_payload_peak), VMS_HEAP(g_array_payload_live));
     VMS_HEAP(g_array_alloc_since_gc) += bytes;
+    if(p2_probe_active()) p2_alloc::state.publish(size_t(ref),o.generation,p2_alloc::Array,bytes);
     return ref;
 }
 static int alloc_obj(int cls) {
     int ref = alloc_slot();
-    VMS_HEAP(g_heap)[ref].cls = cls;
+    Obj& obj = VMS_HEAP(g_heap)[ref];
+    obj.cls = cls;
     if (cls >= 0) {
-        VMS_HEAP(g_heap)[ref].fields.assign(VMS_CL(g_classes)[cls].instance_fields, Value{});
-        for (int c = cls; c >= 0; c = VMS_CL(g_classes)[c].super_id)
-            for (const auto& f : VMS_CL(g_classes)[c].fields)
-                if (!f.is_static && (f.desc == "J" || f.desc == "D")) VMS_HEAP(g_heap)[ref].fields[f.slot] = Value::of_l(0);
+        const Class& cobj = VMS_CL(g_classes)[cls];
+        obj.fields.assign(cobj.instance_fields, Value{});
+        if (cobj.layout_cached) {
+            for (int slot : cobj.wide_instance_slots) obj.fields[size_t(slot)] = Value::of_l(0);
+        } else {
+            for (int c = cls; c >= 0; c = VMS_CL(g_classes)[c].super_id)
+                for (const auto& f : VMS_CL(g_classes)[c].fields)
+                    if (!f.is_static && (f.desc == "J" || f.desc == "D")) obj.fields[f.slot] = Value::of_l(0);
+        }
+        if(p2_probe_active()) p2_alloc::state.publish(size_t(ref),obj.generation,p2_alloc::Object,obj.fields.size()*sizeof(Value));
+        if (cobj.layout_cached) {
+            if (cobj.is_java_thread) p1_event("worker created ref=%d class=%s",ref,cobj.name.c_str());
+        } else {
+            for(int c=cls;c>=0;c=VMS_CL(g_classes)[c].super_id)if(VMS_CL(g_classes)[c].name=="java/lang/Thread"){p1_event("worker created ref=%d class=%s",ref,cobj.name.c_str());break;}
+        }
+    } else if(p2_probe_active()) {
+        p2_alloc::state.publish(size_t(ref),obj.generation,p2_alloc::Object,0);
     }
-    for(int c=cls;c>=0;c=VMS_CL(g_classes)[c].super_id)if(VMS_CL(g_classes)[c].name=="java/lang/Thread"){p1_event("worker created ref=%d class=%s",ref,VMS_CL(g_classes)[cls].name.c_str());break;}
     return ref;
 }
 static Method* method_at(uint32_t loc) {
@@ -824,6 +905,7 @@ static int make_string(const std::string& s) {
     int cid = ensure_class("java/lang/String");
     int ref = alloc_obj(cid);
     VMS_HEAP(g_heap)[ref].text = std::move(copy);
+    if(p2_probe_active()) p2_alloc::state.string_finish(VMS_HEAP(g_heap)[ref].text.size());
     return ref;
 }
 static int literal_string(const std::string& s, int candidate) {
@@ -890,16 +972,18 @@ static void throw_new(const std::string& cls, const std::string& msg) {
     capture_exception_trace(ref);
     throw_ref(ref);
 }
-static bool class_assignable(int actual, int wanted) {
+static bool class_assignable(int actual, int wanted, int depth = 0) {
     if (actual == wanted) return true;
+    if (depth >= 64 || actual < 0 || size_t(actual) >= VMS_CL(g_classes).size()) return false;
     const auto& c = VMS_CL(g_classes)[actual];
-    if (c.super_id >= 0 && class_assignable(c.super_id, wanted)) return true;
-    for (int i : c.interfaces) if (class_assignable(i, wanted)) return true;
+    if (c.super_id >= 0 && class_assignable(c.super_id, wanted, depth + 1)) return true;
+    for (int i : c.interfaces) if (class_assignable(i, wanted, depth + 1)) return true;
     return false;
 }
 static std::string component_type(const std::string& desc) {
+    if (desc.empty()) return {};
     std::string c = desc.substr(1);
-    if (!c.empty() && c[0] == 'L') return c.substr(1, c.size() - 2);
+    if (!c.empty() && c[0] == 'L') return c.size() >= 2 ? c.substr(1, c.size() - 2) : std::string{};
     return c;
 }
 static bool descriptor_assignable(const std::string& actual, const std::string& want) {
@@ -1180,14 +1264,14 @@ static void gfx_intrinsic(int kind, Value* a) {
     };
     auto coord=[](int x,int y){uint32_t bits=uint32_t(x)+uint32_t(y);int32_t result;std::memcpy(&result,&bits,4);return (int)result;};
     int tx=state(VMS_RS(g_gfx_tx)), ty=state(VMS_RS(g_gfx_ty));
-    if(kind==4) {VMS_RS(g_gfx_color)[self]=a[1].i&0xffffff;gfx_opacity_set(self,255);return;}
+    if(kind==4) {VMS_RS(g_gfx_color)[self]=a[1].i&0xffffff;obj_mark_aux(self,Obj::AuxGfxState);gfx_opacity_set(self,255);return;}
     if(kind==5) {
         if(a[1].i<0||a[1].i>255||a[2].i<0||a[2].i>255||a[3].i<0||a[3].i>255) {
             throw_new("java/lang/IllegalArgumentException","color component");return;
         }
-        VMS_RS(g_gfx_color)[self]=(a[1].i<<16)|(a[2].i<<8)|a[3].i;gfx_opacity_set(self,255);return;
+        VMS_RS(g_gfx_color)[self]=(a[1].i<<16)|(a[2].i<<8)|a[3].i;obj_mark_aux(self,Obj::AuxGfxState);gfx_opacity_set(self,255);return;
     }
-    if(kind==8) {VMS_RS(g_gfx_tx)[self]=coord(tx,a[1].i);VMS_RS(g_gfx_ty)[self]=coord(ty,a[2].i);return;}
+    if(kind==8) {VMS_RS(g_gfx_tx)[self]=coord(tx,a[1].i);VMS_RS(g_gfx_ty)[self]=coord(ty,a[2].i);obj_mark_aux(self,Obj::AuxGfxState);return;}
     if(kind==6 || kind==7) {
         int tw=0,th=0;pixels_of(target,tw,th);
         const int64_t x=coord(a[1].i,tx),y=coord(a[2].i,ty);
@@ -1196,6 +1280,7 @@ static void gfx_intrinsic(int kind, Value* a) {
         const int left=int(std::max(int64_t(0),std::min(int64_t(tw),b.left)));
         const int top=int(std::max(int64_t(0),std::min(int64_t(th),b.top)));
         VMS_RS(g_clip)[self]=Clip{left,top,int(std::max(int64_t(0),b.right-left)),int(std::max(int64_t(0),b.bottom-top)),true};
+        obj_mark_aux(self,Obj::AuxGfxState);
         if(VMS_RS(g_drawacc).on)++VMS_RS(g_drawacc).clips;return;
     }
     if(kind==3) {
@@ -1369,6 +1454,7 @@ static void gfx_bind(int gid, int target, int color) {
     VMS_RS(g_gfx_ty)[gid] = 0;
     int w=0,h=0;pixels_of(target,w,h);
     VMS_RS(g_clip)[gid] = Clip{0,0,w,h,true};
+    obj_mark_aux(gid, Obj::AuxGfxTarget | Obj::AuxGfxState);
 }
 // Display metadata uses existing J2S5 object payloads, not new Java fields.
 struct ScreenMeta { int w=240,h=320;bool full=false,notified=true; };
@@ -1393,6 +1479,7 @@ static void select_screen_sidecar(const std::string& jar,const std::string& iden
     (void)identity; // Automatic size inference from JAR/vendor properties is disabled.
     int w=240,h=320;const int result=logical_screen::sidecar(jar,w,h);
     const char* source=result==1?"explicit_sidecar":result<0?"invalid_sidecar_default":"default_fixed_240x320";
+    if(result==0&&logical_screen::filename_hint(jar,w,h))source="filename_hint";
     VMS_RS(g_screen_w)=w;VMS_RS(g_screen_h)=h;
     log_line("CANVAS size="+std::to_string(w)+"x"+std::to_string(h)+" source="+source+" auto_size=disabled");
 }
@@ -1411,6 +1498,7 @@ static int game_buffer(int canvas) {
     if (Field* f = find_field(cid, "height", "I")) VMS_HEAP(g_heap)[ref].fields[f->slot] = Value::of_i(h);
     if (Field* f = find_field(cid, "mutable", "Z")) VMS_HEAP(g_heap)[ref].fields[f->slot] = Value::of_i(1);
     VMS_RS(g_offscreen)[canvas] = ref;
+    obj_mark_aux(canvas, Obj::AuxOffscreen);
     return ref;
 }
 static bool show_buffer(int image, int x, int y, int width, int height) {
@@ -1454,138 +1542,7 @@ static void reset_game_keys(int canvas) {
 }
 #define J2ME_WAR_DOUBLETAP_VM
 #undef J2ME_WAR_DOUBLETAP_VM
-static bool decode_png(const std::vector<uint8_t>& png, std::vector<uint8_t>& rgb, std::vector<uint8_t>& alpha, int& w, int& h, std::string& err) {
-    static const uint8_t signature[8]={137,80,78,71,13,10,26,10};
-    if(png.size()<8||std::memcmp(png.data(),signature,8)!=0){err="not png";return false;}
-    int bit_depth = 0, color = 0, interlace = 0;
-    std::vector<uint8_t> idat, plte, trns;
-    size_t i = 8;
-    while (i + 12 <= png.size()) {
-        uint32_t n = ru32(&png[i]);
-        if (n > png.size() - i - 12) { err = "bad png chunk"; return false; }
-        std::string type((const char*)&png[i + 4], 4);
-        const uint8_t* body = &png[i + 8];
-        if(type=="IHDR") {
-            if(n!=13||body[10]!=0||body[11]!=0||body[12]>1){err="bad png header";return false;}
-            w=(int)ru32(body);h=(int)ru32(body+4);bit_depth=body[8];color=body[9];interlace=body[12];
-        }
-        else if (type == "PLTE") plte.assign(body, body + n);
-        else if (type == "tRNS") trns.assign(body, body + n);
-        else if (type == "IDAT") idat.insert(idat.end(), body, body + n);
-        else if (type == "IEND") break;
-        i += 12 + n;
-    }
-    int channels = color == 2 ? 3 : color == 4 ? 2 : color == 6 ? 4 : 1;
-    if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || (color != 0 && color != 2 && color != 3 && color != 4 && color != 6)) {
-        err = "png format c" + std::to_string(color) + " d" + std::to_string(bit_depth) + " i" + std::to_string(interlace);
-        return false;
-    }
-    if ((color == 2 || color == 4 || color == 6) && bit_depth != 8) { err = "png depth"; return false; }
-    if (bit_depth != 1 && bit_depth != 2 && bit_depth != 4 && bit_depth != 8) { err = "png depth"; return false; }
-    // PNG permits all zlib window sizes up to 32 KiB, not only CMF 0x78.
-    if (idat.size() < 8 || (idat[0] & 15) != 8 || (idat[0] >> 4) > 7 ||
-        (((unsigned)idat[0] << 8) | idat[1]) % 31 != 0 || (idat[1] & 32)) {
-        err = "png zlib"; return false;
-    }
-    static const int a7r[7] = {0, 0, 4, 0, 2, 0, 1};
-    static const int a7c[7] = {0, 4, 0, 2, 0, 1, 0};
-    static const int a7ri[7] = {8, 8, 8, 4, 4, 2, 2};
-    static const int a7ci[7] = {8, 8, 4, 4, 2, 2, 1};
-    int passes = interlace ? 7 : 1;
-    auto pass_dim = [&](int pass, int& rows, int& cols) {
-        if (!interlace) { rows = h; cols = w; return; }
-        rows = h > a7r[pass] ? (h - a7r[pass] + a7ri[pass] - 1) / a7ri[pass] : 0;
-        cols = w > a7c[pass] ? (w - a7c[pass] + a7ci[pass] - 1) / a7ci[pass] : 0;
-    };
-    size_t raw_size = 0;
-    for (int pass = 0; pass < passes; ++pass) {
-        int rows = 0, cols = 0; pass_dim(pass, rows, cols);
-        if (!rows || !cols) continue;
-        raw_size += (size_t)rows * (1 + (cols * channels * bit_depth + 7) / 8);
-    }
-    std::vector<uint8_t> raw(raw_size ? raw_size : 1);
-    unsigned long dlen = raw.size(), slen = idat.size() - 6;
-    bool inflated=false;
-#if J2ME_OPT_FAST_PNG
-    // Reuse the already bundled stb decoder's bounded Huffman fast table.
-    // Keep the existing PNG parser (palettes, Adam7, filters and tRNS), and
-    // the strict ZIP decompressor unchanged. Adler mismatch/unsupported input
-    // falls back to puff rather than silently changing legacy compatibility.
-    if(raw_size<=size_t(INT_MAX) && slen<=unsigned(INT_MAX)) {
-        const int got=stbi_zlib_decode_noheader_buffer(reinterpret_cast<char*>(raw.data()),int(raw_size),
-            reinterpret_cast<const char*>(idat.data()+2),int(slen));
-        if(got>=0 && size_t(got)==raw_size) {
-            uint32_t a=1,b=0;
-            for(size_t off=0;off<raw_size;) {
-                const size_t end=std::min(raw_size,off+5552);
-                while(off<end){a+=raw[off++];b+=a;}
-                a%=65521u;b%=65521u;
-            }
-            inflated=((b<<16)|a)==ru32(idat.data()+idat.size()-4);
-            if(inflated)++VMS_RS(g_png_fast);
-        }
-    }
-#endif
-    if(!inflated) {
-        ++VMS_RS(g_png_fallback);
-        if (puff(raw.data(), &dlen, idat.data() + 2, &slen) != 0 || dlen < raw_size) { err = "png inflate"; return false; }
-    }
-    rgb.assign((size_t)w * h * 3, 0);
-    alpha.assign((size_t)w * h, 255);
-    auto paeth = [](int a, int b, int c) {
-        int pp = a + b - c, pa = std::abs(pp - a), pb = std::abs(pp - b), pc = std::abs(pp - c);
-        if (pa <= pb && pa <= pc) return a;
-        return pb <= pc ? b : c;
-    };
-    size_t p = 0;
-    for (int pass = 0; pass < passes; ++pass) {
-        int rows = 0, cols = 0; pass_dim(pass, rows, cols);
-        if (!rows || !cols) continue;
-        int row_bytes = (cols * channels * bit_depth + 7) / 8;
-        int filter_bpp = std::max(1, (channels * bit_depth) / 8);
-        std::vector<uint8_t> prev(row_bytes, 0), cur(row_bytes, 0);
-        for (int ry = 0; ry < rows; ++ry) {
-            if (p >= raw.size()) { err = "png short"; return false; }
-            int filter = raw[p++];
-            for (int x = 0; x < row_bytes; ++x) {
-                int v = raw[p++], a = x >= filter_bpp ? cur[x - filter_bpp] : 0, b = prev[x], c = x >= filter_bpp ? prev[x - filter_bpp] : 0;
-                if (filter == 1) v += a; else if (filter == 2) v += b; else if (filter == 3) v += (a + b) / 2; else if (filter == 4) v += paeth(a, b, c);
-                else if (filter) { err = "png filter"; return false; }
-                cur[x] = (uint8_t)v;
-            }
-            auto sample = [&](int x) {
-                int bit = x * bit_depth;
-                int byte = cur[bit >> 3];
-                int shift = 8 - bit_depth - (bit & 7);
-                return (byte >> shift) & ((1 << bit_depth) - 1);
-            };
-            for (int rx = 0; rx < cols; ++rx) {
-                int r = 0, g = 0, b = 0, a = 255, s = sample(rx);
-                if (color == 0) {
-                    r = g = b = bit_depth == 8 ? s : s * 255 / ((1 << bit_depth) - 1);
-                    if (trns.size() >= 2 && s == (int)((trns[0] << 8) | trns[1])) a = 0;
-                } else if (color == 2) {
-                    r = cur[rx * 3]; g = cur[rx * 3 + 1]; b = cur[rx * 3 + 2];
-                    if (trns.size() >= 6 && r == trns[1] && g == trns[3] && b == trns[5]) a = 0;
-                } else if (color == 3) {
-                    if (s * 3 + 2 < (int)plte.size()) { r = plte[s * 3]; g = plte[s * 3 + 1]; b = plte[s * 3 + 2]; }
-                    if (s < (int)trns.size()) a = trns[s];
-                } else if (color == 4) {
-                    r = g = b = cur[rx * 2]; a = cur[rx * 2 + 1];
-                } else {
-                    r = cur[rx * 4]; g = cur[rx * 4 + 1]; b = cur[rx * 4 + 2]; a = cur[rx * 4 + 3];
-                }
-                int x = interlace ? a7c[pass] + rx * a7ci[pass] : rx;
-                int y = interlace ? a7r[pass] + ry * a7ri[pass] : ry;
-                size_t di = ((size_t)y * w + x);
-                rgb[di * 3] = (uint8_t)r; rgb[di * 3 + 1] = (uint8_t)g; rgb[di * 3 + 2] = (uint8_t)b;
-                alpha[di] = (uint8_t)a;
-            }
-            prev.swap(cur);
-        }
-    }
-    return true;
-}
+#include "png_decoder.inc"
 static bool gif_subblocks(const std::vector<uint8_t>& g, size_t& p, std::vector<uint8_t>& out, std::string& err) {
     out.clear();
     while (p < g.size()) {
@@ -1643,7 +1600,8 @@ static bool decode_gif(const std::vector<uint8_t>& gif, std::vector<uint8_t>& rg
                 palette.assign(gif.begin() + p, gif.begin() + p + n * 3);
                 p += (size_t)n * 3;
             }
-            if (p >= gif.size() || iw <= 0 || ih <= 0 || palette.size() < 3) { err = "gif img"; return false; }
+            if (p >= gif.size() || iw <= 0 || ih <= 0 || iw > 1024 || ih > 1024 ||
+                int64_t(left) + iw > 1024 || int64_t(top) + ih > 1024 || palette.size() < 3) { err = "gif img"; return false; }
             int min_code = gif[p++];
             if (min_code < 2 || min_code > 8) { err = "gif lzw"; return false; }
             std::vector<uint8_t> data;
@@ -1744,6 +1702,8 @@ static void install_image(Method* m, std::vector<uint8_t> rgb, std::vector<uint8
 static int32_t int_bits(uint32_t v) { int32_t r; std::memcpy(&r, &v, 4); return r; }
 #include "stream_intrinsics.h"
 #include "runtime/library_intrinsics.inc"
+#include "runtime/loading_intrinsics.inc"
+#include "p2_allocation_probe_runtime.inc"
 static int64_t long_bits(uint64_t v) { int64_t r; std::memcpy(&r, &v, 8); return r; }
 template<class T> static T java_fp_integer(double v) {
     if (std::isnan(v)) return 0;
@@ -1787,16 +1747,60 @@ static int stream_from(const std::vector<uint8_t>& data) {
     return ref;
 }
 #include "threading.h"
+#include "m3g_primitive_fill.h"
+VMS_RS_ACCESSOR(m3g_primitive_fill, m3g_fill::State)
 #include "m3g_support.h"
+#include "micro3d_support.h"
+static void report_m3g_primitive_fill() {
+    const auto& state = VMS_RS(m3g_primitive_fill);
+    if (!state.observing) return;
+    const auto& s = state.stats;
+    log_line("M3GFILL schema=1 enabled=" + std::to_string(state.enabled) +
+             " reference=" + std::to_string(state.reference) +
+             " calls=" + std::to_string(s.calls) + " hits=" + std::to_string(s.hits) +
+             " elements=" + std::to_string(s.elements) + " bypasses=" + std::to_string(s.bypasses) +
+             " guard_declines=" + std::to_string(s.guard_declines) +
+             " storage_declines=" + std::to_string(s.storage_declines) +
+             " scope=vm_cumulative_nonempty_fill_native_calls not_serialized=1 timing=none");
+    log_line("M3GTARGETCOPY schema=1 reads=" + std::to_string(state.target_reads) +
+             " read_pixels=" + std::to_string(state.target_read_pixels) +
+             " writes=" + std::to_string(state.target_writes) +
+             " write_pixels=" + std::to_string(state.target_write_pixels) +
+             " scope=vm_cumulative_bulk_transfers not_serialized=1 timing=none");
+}
 #include "m3g_geometry.h"
 #include "m3g_texture238.h"
 #include "m3g_span239.h"
 #include "m3g_row240.h"
+#include "m3g_p1b_report.inc"
+#include "p2_allocation_probe_report.inc"
+static void p2_site_publication(unsigned depth,uint32_t length,int ref,uint32_t generation,uint8_t kind,uint64_t payload);
+static void report_p2_site_lifetime();
+static void report_p2_site_lifetime_row(size_t row,uint64_t cycle);
+#include "p2_multiarray_census.inc"
+#include "p2_site_lifetime.inc"
 #include "m3g_image241.h"
 #include "m3g_sprite241.h"
 #include "m3g_mesh242.h"
 #include "m3g_lighting242.h"
 #include "m3g_assembly242.h"
+#include "m3g_submesh242.h"
+#include "m3g_native_intrinsics.h"
+
+#if defined(J2ME_HOST_VITA)
+static void report_m3g_a2_backup() {
+    const auto& s = VMS_RS(m3g_a2_backup);
+    if (!s.observing) return;
+    log_line("M3GA2BACKUP schema=1 packed_captures=" + std::to_string(s.packed_captures) +
+             " legacy_captures=" + std::to_string(s.legacy_captures) +
+             " allocation_failures=" + std::to_string(s.allocation_failures) +
+             " color_bytes=" + std::to_string(s.color_bytes) + " depth_bytes=" + std::to_string(s.depth_bytes) +
+             " rollbacks=" + std::to_string(s.rollbacks) +
+             " pool_reuses=" + std::to_string(s.pool_reuses) +
+             " empty_skips=" + std::to_string(s.empty_skips) +
+             " scope=vm_cumulative_logical_snapshot_payload not_serialized=1 timing=none");
+}
+#endif
 
 #include "runtime/midp_bridge.inc"
 
@@ -1818,16 +1822,32 @@ static void place_args(std::vector<Value>& locals, const std::vector<Value>& a) 
 #include "gc_roots.h"
 // Mark phase (roots from every module's roots(), then trace). Also the test hook for root-set comparisons.
 static void gc_mark_phase(std::vector<char>& mark, std::vector<int>& work, bool allow_parallel = true) {
+    const bool p2_observe=allow_parallel && p2_probe_active();
+    const int64_t p2_roots_begin=p2_observe?paint_clock_us():0;
     auto root = [&](int ref) {
         if (ref <= 0 || ref >= (int)VMS_HEAP(g_heap).size() || mark[ref]) return;
         mark[ref] = 1; work.push_back(ref);
     };
     auto root_val = [&](const Value& v) { if (v.ref > 0) root(v.ref); };
     struct Visitor {
-        decltype(root)& r; decltype(root_val)& rv;
-        void ref(int x) { r(x); } void val(const Value& x) { rv(x); }
-    } visitor{root, root_val};
+        decltype(root)& r; decltype(root_val)& rv; const std::vector<char>& mark;
+        bool observe; unsigned kind=0;
+        void category(unsigned n) { kind=n; }
+        void ref(int x) {
+            const bool valid=x>0 && size_t(x)<mark.size();
+            if(observe) p2_alloc::state.root(kind,valid,valid&&!mark[size_t(x)]);
+            r(x);
+        }
+        void val(const Value& x) {
+            const bool valid=x.ref>0 && size_t(x.ref)<mark.size();
+            if(observe) p2_alloc::state.root(kind,valid,valid&&!mark[size_t(x.ref)]);
+            rv(x);
+        }
+    } visitor{root, root_val, mark, p2_observe};
     j2me_gc::all_roots(visitor);
+    const int64_t p2_trace_begin=p2_observe?paint_clock_us():0;
+    if(p2_observe) p2_alloc::state.wall(1,p2_roots_begin,p2_trace_begin);
+    struct P2TraceDone { bool on; int64_t begin; ~P2TraceDone() { if(on) p2_alloc::state.wall(2,begin,paint_clock_us()); } } p2_trace_done{p2_observe,p2_trace_begin};
     const bool p7_adapt = allow_parallel && p7gc::g_enabled && VMS_HEAP(g_heap).size() >= p7gc::MinSlots;
     const int p7_mode = p7_adapt ? (r4::state.active?1:p7gc::g_adapt.choose()) : 0;
     const auto p7_t0 = std::chrono::steady_clock::now();
@@ -1837,16 +1857,36 @@ static void gc_mark_phase(std::vector<char>& mark, std::vector<int>& work, bool 
         const size_t slots = VMS_HEAP(g_heap).size();
         const auto& heap = VMS_HEAP(g_heap); const auto& targets = VMS_RS(g_gfx_target); const auto& buffers = VMS_RS(g_offscreen);
         auto children = [&heap, &targets, &buffers](int ref, auto& push) -> uint64_t { // same edges as the serial loop below
-            auto target = targets.find(ref); if (target != targets.end()) push(target->second);
-            auto buffer = buffers.find(ref); if (buffer != buffers.end()) push(buffer->second);
             const Obj& o = heap[ref];
+            if (o.aux_flags & (Obj::AuxGfxTarget | Obj::AuxOffscreen)) {
+                if (o.aux_flags & Obj::AuxGfxTarget) {
+                    auto target = targets.find(ref); if (target != targets.end()) push(target->second);
+                }
+                if (o.aux_flags & Obj::AuxOffscreen) {
+                    auto buffer = buffers.find(ref); if (buffer != buffers.end()) push(buffer->second);
+                }
+            }
             for (auto& v : o.fields) if (v.ref > 0) push(v.ref);
-            if (o.is_array && o.elems.references()) { for (size_t i = 0; i < o.elems.size(); ++i) push(o.elems.get(i).ref); return o.elems.size(); }
+            if (o.is_array && o.elems.references()) {
+                const size_t n = o.elems.size();
+                if (const int32_t* refs = o.elems.ref_data()) {
+                    for (size_t i = 0; i < n; ++i) if (refs[i] > 0) push(refs[i]);
+                } else {
+                    for (size_t i = 0; i < n; ++i) push(o.elems.get(i).ref);
+                }
+                return n;
+            }
             return 0;
         };
         p7gc::Shared shared; shared.pool = work; char* m = mark.data();
+#ifdef J2ME_P7_WORKER_H
+        shared.n = p7::Pool::Workers + 1;
+#endif
         uint64_t t[p7::Pool::Workers];
         for (int w = 0; w < p7::Pool::Workers; ++w) t[w] = p7::pool().submit([&shared, m, slots, &children] { p7gc::trace_worker(shared, m, slots, children); }, w);
+#ifdef J2ME_P7_WORKER_H
+        p7gc::trace_worker(shared, m, slots, children);
+#endif
         { P7_SCOPE(GcWait); for (int w = 0; w < p7::Pool::Workers; ++w) p7::pool().wait(t[w]); }
         VMS_HEAP(g_gc_array_refs_scanned) += shared.scanned.load();
         ++p7gc::g_parallel; p7_done(1);
@@ -1863,20 +1903,32 @@ static void gc_mark_phase(std::vector<char>& mark, std::vector<int>& work, bool 
     }
     if (allow_parallel && p7gc::g_enabled) ++p7gc::g_serial_small;
     struct P7SerialDone { decltype(p7_done)& f; bool on; ~P7SerialDone() { if (on) f(0); } } p7_serial_done{p7_done, p7_adapt};
+    auto& heap_ref = VMS_HEAP(g_heap);
     for (size_t sp = 0; sp < work.size(); ++sp) {
         const int ref = work[sp];
         // Native associations are references owned by their Java object, not
         // independent roots: a live Graphics retains its Image, and a live
         // GameCanvas retains its buffer.
-        auto target = VMS_RS(g_gfx_target).find(ref);
-        if (target != VMS_RS(g_gfx_target).end()) root(target->second);
-        auto buffer = VMS_RS(g_offscreen).find(ref);
-        if (buffer != VMS_RS(g_offscreen).end()) root(buffer->second);
-        Obj& o = VMS_HEAP(g_heap)[ref];
+        Obj& o = heap_ref[ref];
+        if (o.aux_flags & (Obj::AuxGfxTarget | Obj::AuxOffscreen)) {
+            if (o.aux_flags & Obj::AuxGfxTarget) {
+                auto target = VMS_RS(g_gfx_target).find(ref);
+                if (target != VMS_RS(g_gfx_target).end()) root(target->second);
+            }
+            if (o.aux_flags & Obj::AuxOffscreen) {
+                auto buffer = VMS_RS(g_offscreen).find(ref);
+                if (buffer != VMS_RS(g_offscreen).end()) root(buffer->second);
+            }
+        }
         for (auto& v : o.fields) root_val(v);
         if (o.is_array && o.elems.references()) {
-            VMS_HEAP(g_gc_array_refs_scanned) += o.elems.size();
-            for (size_t i = 0; i < o.elems.size(); ++i) root(o.elems.get(i).ref);
+            const size_t n = o.elems.size();
+            VMS_HEAP(g_gc_array_refs_scanned) += n;
+            if (const int32_t* refs = o.elems.ref_data()) {
+                for (size_t i = 0; i < n; ++i) if (refs[i] > 0) root(refs[i]);
+            } else {
+                for (size_t i = 0; i < n; ++i) root(o.elems.get(i).ref);
+            }
         }
     }
 }
@@ -1884,6 +1936,10 @@ static void gc_collect(const std::string& why) { P61_SCOPE(3, nullptr); P7_SCOPE
     RuntimeProfileScope gc(VMS_EXEC(g_runtime_profile),RuntimeProfile::Kind::GC);
     ++VMS_HEAP(g_gc_cycles);
     const int64_t gc_started_us=paint_clock_us();
+    const bool p2_observe=p2_probe_active();
+    if(p2_observe) { p2_probe_epoch(); ++p2_alloc::state.gc_calls; }
+    const bool p2_site_observed=p2_site_observe();
+    const int64_t p2_scratch_begin=p2_observe?paint_clock_us():0;
 #if J2ME_OPT_GC_SCRATCH
     auto& mark=VMS_HEAP(g_gc_mark_scratch);
     mark.assign(VMS_HEAP(g_heap).size(),0);
@@ -1894,27 +1950,111 @@ static void gc_collect(const std::string& why) { P61_SCOPE(3, nullptr); P7_SCOPE
     std::vector<char> mark(VMS_HEAP(g_heap).size(),0);
     std::vector<int> work;
 #endif
+    if(p2_observe) p2_alloc::state.wall(0,p2_scratch_begin,paint_clock_us());
     gc_mark_phase(mark, work);
+    const int64_t p2_sweep_begin=p2_observe?paint_clock_us():0;
     // Derived indexes are weak: discard dead array identities BEFORE reuse.
     VMS_NATIVE(g_library_indexes).sweep([&](int ref) { return ref>0 && size_t(ref)<mark.size() && mark[ref]; });
     int freed = 0, live = 0;
-    for (int i = 1; i < (int)VMS_HEAP(g_heap).size(); ++i) {
-        if (mark[i]) { live++; continue; }
-        bool vacant = VMS_HEAP(g_heap)[i].cls < 0 && !VMS_HEAP(g_heap)[i].is_array && VMS_HEAP(g_heap)[i].text.empty() && VMS_HEAP(g_heap)[i].pixels.empty() &&
-                      VMS_HEAP(g_heap)[i].fields.empty() && VMS_HEAP(g_heap)[i].elems.empty();
+    auto& heap_ref = VMS_HEAP(g_heap);
+    const int heap_size = (int)heap_ref.size();
+#if defined(J2ME_P7_WORKER_H)
+    if (!p2_observe && !p2_site_observed && !r4::state.active &&
+        heap_size >= 4096 && p7::pool().enabled()) {
+        static std::vector<int> s_band_free[3];
+        static std::vector<std::pair<int, uint8_t>> s_band_aux[3];
+        const int span = heap_size - 1;
+        const int b1 = 1 + span / 3;
+        const int b2 = 1 + (2 * span) / 3;
+        const int bounds[4] = {1, b1, b2, heap_size};
+        int band_live[3] = {0, 0, 0};
+        size_t band_payload_freed[3] = {0, 0, 0};
+        const char* const mark_ptr = mark.data();
+        p7::pool().parallel_3way([&](int band) {
+            const int s_idx = bounds[band], e_idx = bounds[band + 1];
+            auto& fvec = s_band_free[band];
+            auto& avec = s_band_aux[band];
+            fvec.clear();
+            avec.clear();
+            int loc_live = 0;
+            size_t loc_payload = 0;
+            for (int i = s_idx; i < e_idx; ++i) {
+                if (mark_ptr[i]) { ++loc_live; continue; }
+                Obj& o = heap_ref[i];
+                if (o.cls < 0 && !o.is_array && o.fields.empty() && o.elems.empty() &&
+                    o.text.empty() && o.pixels.empty()) {
+                    continue;
+                }
+                loc_payload += o.elems.payload_bytes();
+                const uint8_t aux = o.aux_flags;
+                if (aux) avec.emplace_back(i, aux);
+                o.recycle_slot(true);
+                fvec.push_back(i);
+            }
+            band_live[band] = loc_live;
+            band_payload_freed[band] = loc_payload;
+        });
+        live = band_live[0] + band_live[1] + band_live[2];
+        const size_t total_payload_freed = band_payload_freed[0] + band_payload_freed[1] + band_payload_freed[2];
+        VMS_HEAP(g_array_payload_live) -= total_payload_freed;
+        const size_t total_freed = s_band_free[0].size() + s_band_free[1].size() + s_band_free[2].size();
+        auto& free_list = VMS_HEAP(g_free);
+        if (free_list.capacity() < free_list.size() + total_freed) {
+            free_list.reserve(free_list.size() + total_freed);
+        }
+        for (int b = 0; b < 3; ++b) {
+            for (const auto& ap : s_band_aux[b]) {
+                const int idx = ap.first;
+                const uint8_t aux = ap.second;
+                if (aux & Obj::AuxExceptionTrace) VMS_DIAG(g_exception_traces).erase(idx);
+                if (aux & Obj::AuxMonitor) VMS_EXEC(g_monitors).erase(idx);
+                if (aux & Obj::AuxOffscreen) VMS_RS(g_offscreen).erase(idx);
+                if (aux & Obj::AuxGfxState) {
+                    VMS_RS(g_gfx_color).erase(idx); VMS_RS(g_gfx_tx).erase(idx);
+                    VMS_RS(g_gfx_ty).erase(idx); VMS_RS(g_clip).erase(idx);
+                }
+                if (aux & Obj::AuxGfxTarget) VMS_RS(g_gfx_target).erase(idx);
+            }
+            free_list.insert(free_list.end(), s_band_free[b].begin(), s_band_free[b].end());
+        }
+        freed = int(total_freed);
+        resver::g_stats.generations += uint64_t(total_freed);
+    } else
+#endif
+    for (int i = 1; i < heap_size; ++i) {
+        if (!p2_observe && !p2_site_observed && mark[i]) { ++live; continue; }
+        Obj& o = heap_ref[i];
+        if(p2_observe) p2_alloc::state.sweep(size_t(i),o.generation,mark[i]!=0);
+        if (mark[i]) { if(p2_site_observed) p2_site::state.sweep(size_t(i),o.generation,true,true); live++; continue; }
+        bool vacant = o.cls < 0 && !o.is_array && o.fields.empty() && o.elems.empty() &&
+                      o.text.empty() && o.pixels.empty();
+        if(p2_site_observed) p2_site::state.sweep(size_t(i),o.generation,false,!vacant);
         if (vacant) continue;
-        VMS_HEAP(g_array_payload_live) -= VMS_HEAP(g_heap)[i].elems.payload_bytes();
-        VMS_DIAG(g_exception_traces).erase(i);
-        { const uint32_t gen = VMS_HEAP(g_heap)[i].generation + 1; VMS_HEAP(g_heap)[i] = Obj{}; VMS_HEAP(g_heap)[i].generation = gen; ++resver::g_stats.generations; } // P2.5: freed slot gets a new generation
-        VMS_EXEC(g_monitors).erase(i);
-        VMS_RS(g_offscreen).erase(i);
-        VMS_RS(g_gfx_color).erase(i); VMS_RS(g_gfx_target).erase(i); VMS_RS(g_gfx_tx).erase(i); VMS_RS(g_gfx_ty).erase(i); VMS_RS(g_clip).erase(i);
+        VMS_HEAP(g_array_payload_live) -= o.elems.payload_bytes();
+        const uint8_t aux = o.aux_flags;
+        if (aux) {
+            if (aux & Obj::AuxExceptionTrace) VMS_DIAG(g_exception_traces).erase(i);
+            if (aux & Obj::AuxMonitor) VMS_EXEC(g_monitors).erase(i);
+            if (aux & Obj::AuxOffscreen) VMS_RS(g_offscreen).erase(i);
+            if (aux & Obj::AuxGfxState) {
+                VMS_RS(g_gfx_color).erase(i); VMS_RS(g_gfx_tx).erase(i);
+                VMS_RS(g_gfx_ty).erase(i); VMS_RS(g_clip).erase(i);
+            }
+            if (aux & Obj::AuxGfxTarget) VMS_RS(g_gfx_target).erase(i);
+        }
+        { o.recycle_slot(true); ++resver::g_stats.generations; } // P2.5: freed slot gets a new generation
         VMS_HEAP(g_free).push_back(i); freed++;
+    }
+    if(p2_observe) {
+        p2_alloc::state.wall(3,p2_sweep_begin,paint_clock_us());
+        p2_alloc::state.last_gc_live=uint64_t(live); p2_alloc::state.last_gc_freed=uint64_t(freed);
+        p2_alloc::state.last_gc_slots=VMS_HEAP(g_heap).size();
     }
     if (freed > 0 && (++VMS_HEAP(g_gc_logs) <= 2 || (VMS_HEAP(g_gc_logs) % 20) == 0))
         log_line("GC " + why + " live=" + std::to_string(live) + " freed=" + std::to_string(freed) +
                  " slots=" + std::to_string(VMS_HEAP(g_heap).size()) + " freelist=" + std::to_string(VMS_HEAP(g_free).size()) +
                  " array_bytes=" + std::to_string(VMS_HEAP(g_array_payload_live)) + " array_peak=" + std::to_string(VMS_HEAP(g_array_payload_peak)));
+    VMS_HEAP(g_gc_last_live) = live;
     VMS_HEAP(g_alloc_since) = 0;
     VMS_HEAP(g_array_alloc_since_gc) = 0;
     VMS_RS(g_frame_metrics).pending.gc_pauses.add(uint64_t(std::max<int64_t>(0,paint_clock_us()-gc_started_us)));
@@ -1956,6 +2096,22 @@ static void gc_verify_frames(const char* where) {
     for (auto& t : VMS_EXEC(g_threads)) frames(&t.frames, "thread");
     for (auto& p : VMS_HEAP(g_root_stacks)) frames(p.first, "run_stack");
     for (auto& e : g_native_roots.entries) { if (e.ref) check(*e.ref, "rootscope"); if (e.vals) for (auto& x : *e.vals) check(x.ref, "rootscope_vals"); }
+    auto check_aux = [&](const auto& table, uint8_t flag, const char* what) {
+        for (const auto& kv : table) {
+            if (kv.first > 0 && size_t(kv.first) < VMS_HEAP(g_heap).size() &&
+                !(VMS_HEAP(g_heap)[size_t(kv.first)].aux_flags & flag)) {
+                if (!g_gc_verify.dead++) g_gc_verify.first_dead = std::string(where) + ":aux_" + what + ":" + std::to_string(kv.first);
+            }
+        }
+    };
+    check_aux(VMS_RS(g_gfx_target), Obj::AuxGfxTarget, "gfx_target");
+    check_aux(VMS_RS(g_offscreen), Obj::AuxOffscreen, "offscreen");
+    check_aux(VMS_RS(g_gfx_color), Obj::AuxGfxState, "gfx_color");
+    check_aux(VMS_RS(g_gfx_tx), Obj::AuxGfxState, "gfx_tx");
+    check_aux(VMS_RS(g_gfx_ty), Obj::AuxGfxState, "gfx_ty");
+    check_aux(VMS_RS(g_clip), Obj::AuxGfxState, "clip");
+    check_aux(VMS_EXEC(g_monitors), Obj::AuxMonitor, "monitor");
+    check_aux(VMS_DIAG(g_exception_traces), Obj::AuxExceptionTrace, "ex_trace");
 }
 static void gc_verify_report() {
     if (!g_gc_verify.runs) return;
@@ -2041,8 +2197,17 @@ static void gc_safepoint(GcPoint point) {
         if (VMS_HEAP(g_alloc_since) < stress) { ++g_gc_sp.below_threshold[pi]; return; }
         if (VMS_HEAP(g_gc_cycles) % 1000 == 0) std::fprintf(stderr, "GC_STRESS every=%d forced_cycles_so_far=%llu\n", stress, (unsigned long long)VMS_HEAP(g_gc_cycles));
     }
-    else
-    if (VMS_HEAP(g_alloc_since) < 256 && VMS_HEAP(g_array_alloc_since_gc) < 4 * 1024 * 1024) { ++g_gc_sp.below_threshold[pi]; return; }
+    else {
+        const bool adaptive = g_adaptive_gc_enabled && !r4::state.active;
+#if defined(J2ME_HOST_VITA)
+        const int obj_limit = adaptive ? std::max(512, std::min(16384, VMS_HEAP(g_gc_last_live) / 2)) : 256;
+        const uint64_t array_limit = adaptive ? (16u * 1024u * 1024u) : (4u * 1024u * 1024u);
+#else
+        const int obj_limit = adaptive ? std::max(256, std::min(4096, VMS_HEAP(g_gc_last_live) / 4)) : 256;
+        const uint64_t array_limit = adaptive ? (8u * 1024u * 1024u) : (4u * 1024u * 1024u);
+#endif
+        if (VMS_HEAP(g_alloc_since) < obj_limit && VMS_HEAP(g_array_alloc_since_gc) < array_limit) { ++g_gc_sp.below_threshold[pi]; return; }
+    }
     S0_HOOK(s0_assert_gc_safe());
     if (!gc_safepoint_conditions() && ++g_gc_sp.violations <= 8) log_line("SAFEPOINT gc_safepoint_violation n=" + std::to_string(g_gc_sp.violations) + " point=" + why + " run_depth=" + std::to_string(VMS_EXEC(g_run_depth)) + " pump_depth=" + std::to_string(VMS_EXEC(g_pump_depth)) + " paint_depth=" + std::to_string(VMS_RS(g_paint_depth)) + " open_rootscopes=" + native_roots_open_sites() + " (counted only)");
     ++g_gc_sp.collections[pi];
@@ -2080,7 +2245,14 @@ static void thread_resume() {
     if (VMS_EXEC(g_pump_depth) == 0 && VMS_EXEC(g_run_depth) == 0) VMS_EXEC(g_threads).remove_if([](const JavaThreadContext& t) { return t.state == ThreadState::Terminated && !t.executing; });
 }
 static void thread_pump() { thread_resume(); }
+static bool g_lifecycle_destroyed_stopped = false;
 static void stop_thread(int p1_reason=2) {
+    if (g_lifecycle_destroyed_stopped && p1_reason != 3) {
+        g_lifecycle_destroyed_stopped = false;
+        VMS_EXEC(g_midlet_state) = MidletState::Empty;
+        return;
+    }
+    g_lifecycle_destroyed_stopped = false;
     g_timer_clock_owner=nullptr;
     if(p7::g_window_start.load(std::memory_order_relaxed)){ log_line(p7::counters_summary(p1_reason==3?"destroy":"stop")); p7::g_window_start.store(0,std::memory_order_relaxed); }
     p8_caught_report(); p8::g_caught.clear(); p8::g_caught_total=0; // P8.2: per-launch caught-exception totals
@@ -2118,6 +2290,10 @@ static void stop_thread(int p1_reason=2) {
     }
     startup_trace("stop/player-after");
     startup_trace("stop/audio-before");
+    m3g_row240::m3g_half_fused::release_scratch();
+    m3g_a2_backup::force_release_pool();
+    m3g_field_cache::clear();
+    m3g_span239::clear_unit_cache();
     audio_reset();
     startup_trace("stop/audio-after");
     VMS_EXEC(g_midlet_state)=MidletState::Empty; VMS_PLAT(g_host_paused)=VMS_EXEC(g_lifecycle_busy)=false;
@@ -2125,6 +2301,7 @@ static void stop_thread(int p1_reason=2) {
     VMS_EXEC(g_notify_destroyed)=VMS_EXEC(g_notify_paused)=VMS_EXEC(g_midlet_resume)=false;
     VMS_RS(g_shown)=VMS_RS(g_alert_return)=0; VMS_RS(g_alert_deadline)=0; VMS_RS(g_alert_remaining)=-1; VMS_EXEC(g_serial_calls).clear(); cont_new_epoch(); VMS_PLAT(g_pressed_keys).clear(); VMS_PLAT(g_command_keys).clear(); VMS_PLAT(g_key_states)=0;
     VMS_PLAT(g_rms_suite).clear(); VMS_PLAT(g_rms_import_legacy) = false;
+    j2me_rms_fast_cache::clear();
     VMS_EXEC(g_threads).clear(); VMS_EXEC(g_monitors).clear(); VMS_CL(g_class_objects).clear(); VMS_EXEC(g_main_thread) = JavaThreadContext{};
     VMS_EXEC(g_running_thread) = nullptr; VMS_HEAP(g_root_stacks).clear(); native_roots_reset(); VMS_EXEC(g_active_stack) = nullptr;
     VMS_EXEC(g_thread_live) = false; VMS_EXEC(g_resume_request) = VMS_EXEC(g_can_suspend) = false; VMS_EXEC(g_round_robin) = 0; VMS_EXEC(g_pump_depth) = 0;
@@ -2136,15 +2313,18 @@ static void stop_thread(int p1_reason=2) {
     VMS_EXEC(g_speed_last_paint_us) = VMS_EXEC(g_speed_next_us) = 0;
     VMS_EXEC(g_game_clock)={}; VMS_EXEC(g_game_clock_mode)=-1;VMS_EXEC(g_game_clock_inherited)=false;
     VMS_EXEC(g_poll_calls)=VMS_EXEC(g_poll_gate_reads)=VMS_EXEC(g_poll_waits)=VMS_EXEC(g_poll_wait_us)=0;
+    VMS_EXEC(g_sleep_wait_us)=VMS_EXEC(g_sleep_calls)=0; VMS_EXEC(g_invoke_us)=VMS_EXEC(g_invoke_calls)=VMS_EXEC(g_invoke_pre_us)=0; VMS_EXEC(g_bridge_us)=VMS_EXEC(g_bridge_calls)=0; VMS_EXEC(g_bridge_inpaint_us)=VMS_EXEC(g_bridge_outpaint_us)=0; VMS_EXEC(g_op_hist)=op_hist_table{};VMS_EXEC(g_service_us)=VMS_EXEC(g_service_calls)=VMS_EXEC(g_paint_sum_us)=0; VMS_EXEC(g_bridge_top)=bridge_top_table{};
     VMS_EXEC(g_completed_paint241).reset();
     paint_hotspots241::reset();
     VMS_RS(g_repaint) = false; VMS_EXEC(g_run_depth) = 0; VMS_RS(g_paint_depth) = 0; VMS_RS(g_offscreen).clear(); VMS_EXEC(g_yield) = VMS_EXEC(g_thrown) = false; VMS_EXEC(g_cuts) = 0;
+    VMS_EXEC(g_bridge_depth) = 0; VMS_EXEC(g_invoke_depth) = 0;
     reset_runtime_stats();
 }
 static void reset_runtime_stats() {
 #if defined(J2ME_HOST_VITA)
     // Lifecycle/stat resets start a new reporting epoch; don't charge old draws.
     g_vita_delivery.reset();
+    (void)VMS_PLAT(g_audio_sink).takeStats();
     (void)VMS_PLAT(g_audio_sink).takeDiagnostics();
 #endif
     g_stat_present_seen=VMS_RS(g_present_frames);   // 0.2.113 F4: STAT canvas_fps window starts here
@@ -2168,11 +2348,24 @@ static void reset_runtime_stats() {
     VMS_EXEC(g_wake_stats)={};VMS_EXEC(g_wake_stats).ignore_before_ms=monotonic_ms();VMS_EXEC(g_pace_aligns)=0;
     VMS_EXEC(g_frame_wait_budget)={};VMS_EXEC(g_frame_work_us)=VMS_EXEC(g_frame_work_finished_us)=0;VMS_EXEC(g_last_slice_us)=0;
     VMS_EXEC(g_poll_calls)=VMS_EXEC(g_poll_gate_reads)=VMS_EXEC(g_poll_waits)=VMS_EXEC(g_poll_wait_us)=0;
+    VMS_EXEC(g_sleep_wait_us)=VMS_EXEC(g_sleep_calls)=0; VMS_EXEC(g_invoke_us)=VMS_EXEC(g_invoke_calls)=VMS_EXEC(g_invoke_pre_us)=0; VMS_EXEC(g_bridge_us)=VMS_EXEC(g_bridge_calls)=0; VMS_EXEC(g_bridge_inpaint_us)=VMS_EXEC(g_bridge_outpaint_us)=0; VMS_EXEC(g_op_hist)=op_hist_table{};VMS_EXEC(g_service_us)=VMS_EXEC(g_service_calls)=VMS_EXEC(g_paint_sum_us)=0; VMS_EXEC(g_bridge_top)=bridge_top_table{};
     VMS_EXEC(g_speed_slept_us)=VMS_EXEC(g_speed_cut_us)=VMS_EXEC(g_speed_add_us)=0;
     VMS_EXEC(g_speed_budget_window_frames)=VMS_EXEC(g_speed_group_timeouts)=0;
 }
 // Reporting is only called outside interpreter/native scopes. CPU and wall
 // intervals are deliberately separate; content changes are not logic updates.
+static void report_frame_window(int64_t elapsed_us) {
+    char line[1536];
+    const auto frames=VMS_RS(g_frame_metrics).take();
+    std::snprintf(line,sizeof(line),"FRAMESTAT schema=1 window_ms=%.3f completed_draws=%llu content_changes=%llu unchanged_draws=%llu content_unavailable=%llu interval_count=%llu interval_p50_upper_ms=%.3f interval_p95_upper_ms=%.3f interval_p99_upper_ms=%.3f interval_max_ms=%.3f gc_pause_count=%llu gc_pause_p99_upper_ms=%.3f gc_pause_max_ms=%.3f scope=raw_RGB_draw_completions not_presented_frames=1 logic_fps=unavailable percentile_bucket_us=250",
+        elapsed_us/1000.0,(unsigned long long)frames.completed_draws,(unsigned long long)frames.content_frames,
+        (unsigned long long)frames.unchanged_draws,(unsigned long long)frames.content_unavailable,
+        (unsigned long long)frames.draw_intervals.count,frames.draw_intervals.quantile_upper(50)/1000.0,
+        frames.draw_intervals.quantile_upper(95)/1000.0,frames.draw_intervals.quantile_upper(99)/1000.0,
+        frames.draw_intervals.max_us/1000.0,(unsigned long long)frames.gc_pauses.count,
+        frames.gc_pauses.quantile_upper(99)/1000.0,frames.gc_pauses.max_us/1000.0);
+    log_line(line);
+}
 static void report_optimization_window(int64_t elapsed_us,const RuntimeProfileWindow& w) {
     const int64_t now=j2me_cpu_clock::now_ns();
     const int64_t host_cpu=j2me_cpu_clock::difference(VMS_PLAT(g_cpu_window_start_ns),now);
@@ -2184,15 +2377,12 @@ static void report_optimization_window(int64_t elapsed_us,const RuntimeProfileWi
         w.gc_cpu_ns/1000000.0,w.worker_gc_cpu_ns/1000000.0,w.worker_paint_gc_cpu_ns/1000000.0,
         (unsigned long long)w.cpu_samples,(unsigned long long)w.cpu_unavailable,VMS_EXEC(g_execution_profile).enabled?1:0);
     log_line(line);
-    const auto frames=VMS_RS(g_frame_metrics).take();
-    std::snprintf(line,sizeof(line),"FRAMESTAT schema=1 window_ms=%.3f completed_draws=%llu content_changes=%llu unchanged_draws=%llu content_unavailable=%llu interval_count=%llu interval_p50_upper_ms=%.3f interval_p95_upper_ms=%.3f interval_p99_upper_ms=%.3f interval_max_ms=%.3f gc_pause_count=%llu gc_pause_p99_upper_ms=%.3f gc_pause_max_ms=%.3f scope=raw_RGB_draw_completions not_presented_frames=1 logic_fps=unavailable percentile_bucket_us=250",
-        elapsed_us/1000.0,(unsigned long long)frames.completed_draws,(unsigned long long)frames.content_frames,
-        (unsigned long long)frames.unchanged_draws,(unsigned long long)frames.content_unavailable,
-        (unsigned long long)frames.draw_intervals.count,frames.draw_intervals.quantile_upper(50)/1000.0,
-        frames.draw_intervals.quantile_upper(95)/1000.0,frames.draw_intervals.quantile_upper(99)/1000.0,
-        frames.draw_intervals.max_us/1000.0,(unsigned long long)frames.gc_pauses.count,
-        frames.gc_pauses.quantile_upper(99)/1000.0,frames.gc_pauses.max_us/1000.0);
-    log_line(line);
+#if !defined(J2ME_HOST_VITA)
+    report_frame_window(elapsed_us);
+#endif
+#if defined(J2ME_HOST_VITA)
+    if(!vita_diagnostic_step())return;
+#endif
     std::snprintf(line,sizeof(line),"MEMSTAT schema=1 frame_buffer_reuses=%llu frame_buffer_reserves=%llu pool_retained_bytes=%llu pool_peak_bytes=%llu pool_budget_bytes=%llu pool_discards=%llu gc_mark_capacity_bytes=%llu gc_work_capacity_bytes=%llu frame_snapshot_capacity_bytes=%llu array_payload_bytes=%llu heap_slots=%llu scope=runtime_caches_and_array_payload not_total_RAM=1",
         (unsigned long long)VMS_HEAP(g_frame_buffer_pool).hits,(unsigned long long)VMS_HEAP(g_frame_buffer_pool).misses,
         (unsigned long long)VMS_HEAP(g_frame_buffer_pool).retained_bytes(),(unsigned long long)VMS_HEAP(g_frame_buffer_pool).peak_bytes,(unsigned long long)VMS_HEAP(g_frame_buffer_pool).byte_budget(),
@@ -2208,12 +2398,18 @@ static void report_optimization_window(int64_t elapsed_us,const RuntimeProfileWi
         " scope=compile_configuration jit_and_profile=reference max_batch_ops=1024");
     log_line("VMFLOAT schema=1 enabled="+std::to_string(VMS_EXEC(g_fast_float241_enabled))+" ops="+std::to_string(VMS_EXEC(g_fast_float241_ops))+" scope=window max_batch_ops=1024 safepoints=preserved");
     VMS_EXEC(g_fast_ops)=VMS_EXEC(g_fast_blocks)=VMS_EXEC(g_slow_ops)=VMS_EXEC(g_fast_float241_ops)=0;
+#if defined(J2ME_HOST_VITA)
+    if(!vita_diagnostic_step())return;
+#endif
     std::snprintf(line,sizeof(line),"IMAGECACHE schema=1 hits=%llu misses=%llu inserts=%llu evictions=%llu bypasses=%llu entries=%llu retained_bytes=%llu budget_bytes=%llu png_fast=%llu png_fallback=%llu decode_ms=%.3f copy_ms=%.3f scope=immutable_JAR_resources retained_excludes_inflight_and_Java_images=1",
         (unsigned long long)VMS_RS(g_decoded_images).hits,(unsigned long long)VMS_RS(g_decoded_images).misses,
         (unsigned long long)VMS_RS(g_decoded_images).inserts,(unsigned long long)VMS_RS(g_decoded_images).evictions,(unsigned long long)VMS_RS(g_decoded_images).bypasses,
         (unsigned long long)VMS_RS(g_decoded_images).entries(),(unsigned long long)VMS_RS(g_decoded_images).retained_bytes(),(unsigned long long)VMS_RS(g_decoded_images).byte_budget(),
         (unsigned long long)VMS_RS(g_png_fast),(unsigned long long)VMS_RS(g_png_fallback),VMS_RS(g_image_decode_us)/1000.0,VMS_RS(g_image_copy_us)/1000.0);
     log_line(line);VMS_RS(g_decoded_images).reset_counters();VMS_RS(g_png_fast)=VMS_RS(g_png_fallback)=VMS_RS(g_image_decode_us)=VMS_RS(g_image_copy_us)=0;
+#if defined(J2ME_HOST_VITA)
+    if(!vita_diagnostic_step())return;
+#endif
     const auto li=VMS_NATIVE(g_library_indexes).stats();
     std::snprintf(line,sizeof(line),"LIBSTAT schema=1 indexed_lookups=%llu hits=%llu rebuilds=%llu appended=%llu fallbacks=%llu probes=%llu retained_slot_bytes=%llu byte_budget=%llu leaf_calls=%llu value_bytes=%llu weak_indexes=1",
         (unsigned long long)li.lookups,(unsigned long long)li.hits,(unsigned long long)li.rebuilds,
@@ -2229,10 +2425,19 @@ static void report_optimization_window(int64_t elapsed_us,const RuntimeProfileWi
         " turns="+std::to_string(VMS_EXEC(g_completed_paint241).turns)+" handoffs="+std::to_string(VMS_EXEC(g_completed_paint241).handoffs)+
         " serial_deferrals="+std::to_string(VMS_EXEC(g_completed_paint241).serial_deferrals)+" worker_priorities="+std::to_string(VMS_EXEC(g_completed_paint241).worker_priorities)+
         " budget_us=8000 scope=suite_cumulative boundary=completed_callbacks not_paint_preemption=1");
+#if defined(J2ME_HOST_VITA)
+    if(!vita_diagnostic_step())return;
+#endif
     paint_hotspots241::report();
     m3g_image241::report();m3g_sprite241::report();m3g_mesh242::report();m3g_lighting242::report();m3g_assembly242::report();
+#if !defined(J2ME_HOST_VITA)
+    m3g_submesh242::report();m3g_batch4::report();
+#endif
     log_line("M3GCOVERAGE schema=1 triangles="+std::to_string(VMS_RS(g_m3g_native_triangles))+" triangle_pixels="+std::to_string(VMS_RS(g_m3g_native_pixels))+
         " vectors="+std::to_string(VMS_RS(g_m3g_native_vectors))+" vertices="+std::to_string(VMS_RS(g_m3g_native_vertices))+" matrices="+std::to_string(VMS_RS(g_m3g_native_matrices))+" scope=process_cumulative");
+#if defined(J2ME_HOST_VITA)
+    if(!vita_diagnostic_step())return;
+#endif
     const auto& sp=m3g_span239::stats;
     log_line("M3GSPAN schema=1 enabled="+std::to_string(VMS_RS(g_m3g_span239_enabled))+
         " attempts="+std::to_string(sp.attempts)+" calls="+std::to_string(sp.calls)+" pixels="+std::to_string(sp.pixels)+
@@ -2244,6 +2449,9 @@ static void report_optimization_window(int64_t elapsed_us,const RuntimeProfileWi
         " timed_calls="+std::to_string(sp.timed_calls)+" sample_prepare_us="+std::to_string(sp.prepare_us)+
         " sample_raster_us="+std::to_string(sp.raster_us)+" sample_commit_us="+std::to_string(sp.commit_us)+
         " max_sample_us="+std::to_string(sp.max_sample_us)+" sample_period=64 max_pixels=8 scope=process_cumulative");
+#if defined(J2ME_HOST_VITA)
+    if(!vita_diagnostic_step())return;
+#endif
     const auto& rw=m3g_row240::stats;
     log_line("M3GROW schema=1 enabled="+std::to_string(VMS_RS(g_m3g_row240_enabled))+
         " attempts="+std::to_string(rw.attempts)+" calls="+std::to_string(rw.calls)+" pixels="+std::to_string(rw.pixels)+
@@ -2256,6 +2464,13 @@ static void report_optimization_window(int64_t elapsed_us,const RuntimeProfileWi
         " timed_calls="+std::to_string(rw.timed_calls)+" sample_prepare_us="+std::to_string(rw.prepare_us)+
         " sample_raster_us="+std::to_string(rw.raster_us)+" sample_commit_us="+std::to_string(rw.commit_us)+
         " max_sample_us="+std::to_string(rw.max_sample_us)+" sample_period=64 bounded_pixels=1024 scope=process_cumulative");
+#if !defined(J2ME_HOST_VITA)
+    report_m3g_p1b_diagnostics();
+    report_m3g_primitive_fill();
+#endif
+#if defined(J2ME_HOST_VITA)
+    if(!vita_diagnostic_step())return;
+#endif
     const auto& js=VMS_NATIVE(g_native_jit).stats;
     log_line("JITSTAT schema=1 enabled="+std::to_string(VMS_NATIVE(g_native_jit).enabled)+" available="+std::to_string(VMS_NATIVE(g_native_jit).available)+
         " arch="+jit236::architecture()+" self_test="+std::to_string(VMS_NATIVE(g_native_jit).self_test)+
@@ -2277,9 +2492,18 @@ static void report_optimization_window(int64_t elapsed_us,const RuntimeProfileWi
     // than a zeroed pool that would look like "enabled but idle".
     log_line("JITPOOL disabled=compile_time reason=J2ME_ENABLE_JIT=0");
 #endif
+#if defined(J2ME_HOST_VITA)
+    if(!vita_diagnostic_step())return;
+#endif
     if(VMS_EXEC(g_execution_profile).enabled) {
         std::vector<Method*> hot;
-        for(auto& c:VMS_CL(g_classes))for(auto& m:c.methods)if(m.cpu_profile.calls||m.cpu_profile.self_cpu_ns)hot.push_back(&m);
+        size_t inspected=0;
+        for(auto& c:VMS_CL(g_classes))for(auto& m:c.methods) {
+#if defined(J2ME_HOST_VITA)
+            if((inspected++&63u)==0&&!vita_diagnostic_step())return;
+#endif
+            if(m.cpu_profile.calls||m.cpu_profile.self_cpu_ns)hot.push_back(&m);
+        }
         std::sort(hot.begin(),hot.end(),[](Method* a,Method* b){return a->cpu_profile.self_cpu_ns>b->cpu_profile.self_cpu_ns;});
         for(size_t i=0;i<std::min<size_t>(12,hot.size());++i) {
             const auto* m=hot[i];
@@ -2304,14 +2528,23 @@ static void p1_report_m3g_epoch(){auto v=p1_m3g_values();const auto& b=VMS_DIAG(
 // Old X.enable files are ignored (never an error). Source is recorded for the P810DEFAULTS line.
 static bool p810_switch(const char* name,const char* env,std::string& src){
 #if defined(J2ME_HOST_VITA)
-    // Every P7 feature lives on a worker thread and the Vita build has no
-    // working std::thread (newlib here reports "Enable multithreading to use
-    // std::thread: Not owner", which terminates the process under
-    // -fno-exceptions). They stay off; a single-threaded host is the design.
     (void)env;
-    src="vita_single_threaded";
-    (void)name;
-    return false;
+    if (std::strcmp(name, "jit") == 0) { src = "vita_compiled_out"; return false; }
+    // Audio synthesis already runs on dedicated SceKernel thread PiJavaAudioOut,
+    // and presentation uploads directly to GXM via vita2d.
+    if (std::strcmp(name, "p7-audio") == 0) { src = "vita_native_audio_thread"; return false; }
+    if (std::strcmp(name, "p7-present") == 0) { src = "vita_gpu_present"; return false; }
+    if (j2me_paths::root_entry_stat("vita-smp.reference.enable") == 0) {
+        src = "vita-smp.reference.enable";
+        return false;
+    }
+    const std::string dis = std::string(name) + ".disable";
+    if (j2me_paths::root_entry_stat(dis.c_str()) == 0) {
+        src = dis;
+        return false;
+    }
+    src = "vita_smp_default";
+    return true;
 #elif defined(J2ME_HOST_SWITCH)
     (void)env; struct stat st{}; const std::string p=std::string("sdmc:/switch/j2me/")+name+".disable";
     if(stat(p.c_str(),&st)==0){src=std::string(name)+".disable";return false;}
@@ -2323,10 +2556,26 @@ static bool p810_switch(const char* name,const char* env,std::string& src){
 }
 static void p1_configure(){
     city_diag_configure();
+    {   // Dense logic sampler switch: OFF by default in 00.79+ (opt-in via
+        // vita-logic-hot.enable; vita-logic-hot.reference.enable overrides OFF).
+        const std::string on = j2me_paths::join("vita-logic-hot.enable");
+        const std::string off = j2me_paths::join("vita-logic-hot.reference.enable");
+#if defined(J2ME_HOST_VITA)
+        const bool enabled = j2me_paths::root_entry_stat("vita-logic-hot.enable") == 0;
+        const bool disabled = j2me_paths::root_entry_stat("vita-logic-hot.reference.enable") == 0;
+#else
+        struct stat st{};
+        const bool enabled = stat(on.c_str(), &st) == 0;
+        const bool disabled = stat(off.c_str(), &st) == 0;
+#endif
+        paint_hotspots241::logic_enabled = enabled && !disabled;
+        log_line(std::string("LOGICHOTCONFIG schema=1 enabled=") + std::to_string(paint_hotspots241::logic_enabled ? 1 : 0) +
+                 " period_ms=8 source=" + (disabled ? off : (enabled ? on : std::string("build_default"))) +
+                 " scope=one_second_window sampling=interpreter_invocations not_method_CPU_time=1");
+    }
 #if defined(J2ME_HOST_VITA)
     const std::string path=j2me_paths::join("profile.enable");
-    struct stat p1_probe{};
-    const bool p1_wanted=stat(path.c_str(),&p1_probe)==0;
+    const bool p1_wanted=j2me_paths::root_entry_stat("profile.enable")==0;
     // Native CPU M3G acceleration plus completed-frame presentation protection.
     // M01 allowed post-present speculative frames to be overwritten next turn.
     p1::detail::builtin("P1-M11", VMS_DIAG(g_p1_profile));
@@ -2365,6 +2614,47 @@ static void p1_configure(){
     log_line("P1CONFIG effective geometry_native="+std::to_string(p.geometry_native)+" host_boundary="+std::to_string(p.host_boundary)+" completed_handoff="+std::to_string(p.completed_handoff)+" sprite_native="+std::to_string(p.sprite_native)+" prep_native="+std::to_string(p.prep_native)+" float_batch="+std::to_string(p.float_batch)+" diagnostics="+std::to_string(p.diagnostics)+" texture_native="+std::to_string(VMS_RS(g_m3g_texture238_enabled))+" span_native="+std::to_string(VMS_RS(g_m3g_span239_enabled))+" row_native="+std::to_string(VMS_RS(g_m3g_row240_enabled))+" speed=native renderer=cpu jit_requested=0");
 }
 static void configure_runtime_diagnostics() {
+    // Same-binary rollback for the guarded loading paths. This is host policy,
+    // not Java state, and deliberately does not enter the J2S5 format.
+    bool loading_reference = false;
+    std::string loading_source;
+#if defined(J2ME_HOST_VITA)
+    loading_source = j2me_paths::join("loading-reference.enable");
+    loading_reference = j2me_paths::root_entry_stat("loading-reference.enable") == 0;
+#elif defined(__SWITCH__)
+    struct stat loading_file{};
+    loading_source = "sdmc:/switch/j2me/loading-reference.enable";
+    loading_reference = stat(loading_source.c_str(), &loading_file) == 0;
+#else
+    loading_source = "J2ME_LOADING_REFERENCE";
+    const char* loading_flag = std::getenv(loading_source.c_str());
+    loading_reference = loading_flag && std::strcmp(loading_flag, "1") == 0;
+#endif
+    loading_intrinsics_set_enabled(!loading_reference);
+    // Independent hash-only rollback leaves the five accepted loading paths on.
+    bool hash_reference = false;
+    std::string hash_source;
+#if defined(J2ME_HOST_VITA)
+    hash_source = j2me_paths::join("string-hash-reference.enable");
+    hash_reference = j2me_paths::root_entry_stat("string-hash-reference.enable") == 0;
+#elif defined(__SWITCH__)
+    struct stat hash_file{};
+    hash_source = "sdmc:/switch/j2me/string-hash-reference.enable";
+    hash_reference = stat(hash_source.c_str(), &hash_file) == 0;
+#else
+    hash_source = "J2ME_STRING_HASH_REFERENCE";
+    const char* hash_flag = std::getenv(hash_source.c_str());
+    hash_reference = hash_flag && std::strcmp(hash_flag, "1") == 0;
+#endif
+    string_hash_intrinsics_set_enabled(!hash_reference);
+    loading_intrinsics_reset_stats();
+    log_line("HASHCONFIG schema=1 enabled=" + std::to_string(string_hash_intrinsics_enabled()) +
+        " reference=" + std::to_string(hash_reference) + " source=" + hash_source +
+        " loading_enabled=" + std::to_string(loading_intrinsics_enabled()) +
+        " r4_certified=0 fallback=original_Java scope=process_configuration");
+    log_line("LOADINGCONFIG schema=1 enabled=" + std::to_string(loading_intrinsics_enabled()) +
+        " reference=" + std::to_string(loading_reference) + " source=" + loading_source +
+        " r4_certified=0 fallback=original_Java scope=process_configuration");
     log_line("OFFLINE_POLICY schema=2 sms=always_sent payment=always_success log=SMSSKIP dialogs=0 incoming_sms=none network=unavailable bluetooth=unavailable");
     s0_configure_hook();cont_configure();
 #ifdef __SWITCH__
@@ -2410,6 +2700,307 @@ static void configure_runtime_diagnostics() {
 #endif
     VMS_RS(g_host_boundary242_enabled)=VMS_RS(g_m3g_mesh242_enabled);
     p1_configure();
+#if defined(J2ME_HOST_VITA)
+#define J2ME_VITA_A2_DEFAULT "1"
+#else
+#define J2ME_VITA_A2_DEFAULT "0"
+#endif
+    // A1 per-submesh assembly: default ON on Vita (3dperf1), opt-in elsewhere.
+    // The reference marker/env forces it off even when the enable marker exists.
+#if defined(J2ME_HOST_VITA)
+    // 3dperf1: default ON on Vita (Snake 3D A/B: 3/3 pairs faster, -36%..-55% ms/paint).
+    // m3g-submesh242.reference.enable restores the original Java submesh route.
+    const bool submesh242_marker =
+        j2me_paths::root_entry_stat("m3g-submesh242.enable") == 0;
+    const bool submesh242_enable = true;
+    const bool submesh242_reference =
+        j2me_paths::root_entry_stat("m3g-submesh242.reference.enable") == 0;
+    const char* submesh242_source = submesh242_marker ? "marker" : "default";
+#elif defined(__SWITCH__)
+    struct stat submesh242{};
+    const bool submesh242_enable =
+        stat("sdmc:/switch/j2me/m3g-submesh242.enable", &submesh242) == 0;
+    const bool submesh242_reference =
+        stat("sdmc:/switch/j2me/m3g-submesh242.reference.enable", &submesh242) == 0;
+    const char* submesh242_source = "marker";
+#else
+    auto flag242=[](const char* s){const char* v=std::getenv(s);return v&&std::strcmp(v,"1")==0;};
+    const bool submesh242_enable = flag242("J2ME_M3G_SUBMESH242");
+    const bool submesh242_reference = flag242("J2ME_M3G_SUBMESH242_REFERENCE");
+    const char* submesh242_source = "env";
+#endif
+    VMS_RS(g_m3g_submesh242_enabled) =
+        submesh242_enable && !submesh242_reference && VMS_RS(g_m3g_mesh242_enabled);
+    log_line("M3G_SUBMESH242 enabled="+std::to_string(VMS_RS(g_m3g_submesh242_enabled))+
+             " source="+submesh242_source+" reference="+std::to_string(submesh242_reference)+
+             " default="+std::string(J2ME_VITA_A2_DEFAULT));
+    // Fused batch half (VITA9): default OFF; requires A2 enabled. The reference
+    // marker/env forces the old per-half draw_half route even when enabled.
+#if defined(J2ME_HOST_VITA)
+    // 3dperf1: default ON on Vita; m3g-half-fused.reference.enable restores per-half draw_half.
+    const bool half_fused_marker =
+        j2me_paths::root_entry_stat("m3g-half-fused.enable") == 0;
+    const bool half_fused_enable = true;
+    const bool half_fused_reference =
+        j2me_paths::root_entry_stat("m3g-half-fused.reference.enable") == 0;
+    const char* half_fused_source = half_fused_marker ? "marker" : "default";
+#elif defined(__SWITCH__)
+    const bool half_fused_enable =
+        stat("sdmc:/switch/j2me/m3g-half-fused.enable", &submesh242) == 0;
+    const bool half_fused_reference =
+        stat("sdmc:/switch/j2me/m3g-half-fused.reference.enable", &submesh242) == 0;
+    const char* half_fused_source = "marker";
+#else
+    const bool half_fused_enable = flag242("J2ME_M3G_HALF_FUSED");
+    const bool half_fused_reference = flag242("J2ME_M3G_HALF_FUSED_REFERENCE");
+    const char* half_fused_source = "env";
+#endif
+    VMS_RS(g_m3g_half_fused_enabled) =
+        half_fused_enable && !half_fused_reference && VMS_RS(g_m3g_submesh242_enabled);
+    log_line("M3G_HALF_FUSED enabled="+std::to_string(VMS_RS(g_m3g_half_fused_enabled))+
+             " source="+half_fused_source+" reference="+std::to_string(half_fused_reference)+
+             " default="+std::string(J2ME_VITA_A2_DEFAULT));
+#if defined(J2ME_HOST_VITA)
+    auto& a2_backup = VMS_RS(m3g_a2_backup);
+    const bool a2_backup_reference =
+        j2me_paths::root_entry_stat("m3g-a2-backup.reference.enable") == 0;
+    const bool a2_tight_reference =
+        j2me_paths::root_entry_stat("m3g-a2-tight.reference.enable") == 0;
+    a2_backup.packed = !a2_backup_reference;
+    a2_backup.tight_reuse = !a2_backup_reference && !a2_tight_reference;
+    a2_backup.observing =
+        j2me_paths::root_entry_stat("m3g-a2-backup.diagnostics.enable") == 0;
+    // 00.73: dry-run preflight skips the rollback capture when every half proves it
+    // will succeed with stores suppressed.  The reference marker restores the old
+    // always-capture behaviour for an exact A/B.
+    // 00.73: still EXPERIMENTAL.  The HOST A2 suite shows one late-decline scene
+    // where a clean sweep does not reproduce the real pass, so the skip stays
+    // opt-in until that divergence is understood.
+    const bool a2_dry_enable =
+        j2me_paths::root_entry_stat("m3g-a2-dryrun.enable") == 0;
+    const bool a2_dry_reference =
+        j2me_paths::root_entry_stat("m3g-a2-dryrun.reference.enable") == 0;
+    a2_backup.dryrun = a2_dry_enable && !a2_dry_reference;
+    // 00.76 (P0): pooled tight-bbox PackedRect is back to default after 00.73
+    // hardware profiling proved row_undo regressed 3D FPS by 14-22%. Keep
+    // opt-in via m3g-a2-rowundo.enable (overridden by .reference.enable).
+    const bool a2_rowundo_enable =
+        j2me_paths::root_entry_stat("m3g-a2-rowundo.enable") == 0;
+    const bool a2_rowundo_reference =
+        j2me_paths::root_entry_stat("m3g-a2-rowundo.reference.enable") == 0;
+    const bool a2_env_skip_ref =
+        j2me_paths::root_entry_stat("m3g-a2-envelope-skip.reference.enable") == 0;
+    a2_backup.row_undo = a2_rowundo_enable && !a2_rowundo_reference;
+    a2_backup.envelope_skip = !a2_backup_reference && !a2_env_skip_ref;
+    log_line("M3G_A2_BACKUP schema=1 packed=" + std::to_string(a2_backup.packed) +
+             " tight_reuse=" + std::to_string(a2_backup.tight_reuse) +
+             " reference=" + std::to_string(a2_backup_reference) +
+             " tight_reference=" + std::to_string(a2_tight_reference) +
+             " observing=" + std::to_string(a2_backup.observing) +
+             " dryrun=" + std::to_string(a2_backup.dryrun) +
+             " row_undo=" + std::to_string(a2_backup.row_undo) +
+             " envelope_skip=" + std::to_string(a2_backup.envelope_skip) +
+             " dry_reference=" + std::to_string(a2_dry_reference));
+#elif !defined(__SWITCH__)
+    // Desktop tracking build: same switch through the environment so the HOST
+    // pixel tests can A/B the capture skip against the old always-capture route.
+    auto& a2_backup = VMS_RS(m3g_a2_backup);
+    const bool a2_backup_reference = flag242("J2ME_M3G_A2_BACKUP_REFERENCE");
+    const bool a2_tight_reference = flag242("J2ME_M3G_A2_TIGHT_REFERENCE");
+    a2_backup.packed = true;
+    a2_backup.tight_reuse = !a2_tight_reference;
+    a2_backup.observing = flag242("J2ME_M3G_A2_BACKUP_DIAGNOSTICS");
+    const bool a2_dry_reference = flag242("J2ME_M3G_A2_DRYRUN_REFERENCE");
+    a2_backup.dryrun = flag242("J2ME_M3G_A2_DRYRUN") && !a2_dry_reference;
+    a2_backup.row_undo = flag242("J2ME_M3G_A2_ROWUNDO") && !flag242("J2ME_M3G_A2_ROWUNDO_REFERENCE");
+    a2_backup.envelope_skip = !a2_backup_reference && !flag242("J2ME_M3G_A2_ENVELOPE_SKIP_REFERENCE") &&
+                              !flag242("J2ME_M3G_BATCH5_REFERENCE");
+    log_line("M3G_A2_BACKUP schema=1 packed=" + std::to_string(a2_backup.packed) +
+             " tight_reuse=" + std::to_string(a2_backup.tight_reuse) +
+             " reference=" + std::to_string(a2_backup_reference) +
+             " tight_reference=" + std::to_string(a2_tight_reference) +
+             " observing=" + std::to_string(a2_backup.observing) +
+             " dryrun=" + std::to_string(a2_backup.dryrun) +
+             " row_undo=" + std::to_string(a2_backup.row_undo) +
+             " envelope_skip=" + std::to_string(a2_backup.envelope_skip) +
+             " dry_reference=" + std::to_string(a2_dry_reference));
+#endif
+    // Independent of A2/fused half. Keep a same-binary reference for the
+    // transfers and fills together, and the existing fill-only reference.
+#if defined(J2ME_HOST_VITA)
+    const bool fill_requested = j2me_paths::root_entry_stat("m3g-primitive-fill.enable")==0;
+    const bool fill_reference = j2me_paths::root_entry_stat("m3g-primitive-fill.reference.enable")==0;
+    const bool buffer_reference = j2me_paths::root_entry_stat("m3g-buffer.reference.enable")==0;
+    const char* fill_source = "marker";
+#elif defined(__SWITCH__)
+    struct stat fill_marker{};
+    const bool fill_requested = stat("sdmc:/switch/j2me/m3g-primitive-fill.enable", &fill_marker)==0;
+    const bool fill_reference = stat("sdmc:/switch/j2me/m3g-primitive-fill.reference.enable", &fill_marker)==0;
+    const bool buffer_reference = false;
+    const char* fill_source = "marker";
+#else
+    auto fill_env=[](const char* key){const char* value=std::getenv(key);return value&&std::strcmp(value,"1")==0;};
+    const bool fill_requested = fill_env("J2ME_M3G_PRIMITIVE_FILL");
+    const bool fill_reference = fill_env("J2ME_M3G_PRIMITIVE_FILL_REFERENCE");
+    const bool buffer_reference = false;
+    const char* fill_source = "env";
+#endif
+    auto& buffers = VMS_RS(m3g_primitive_fill);
+    buffers.configure(fill_requested, fill_reference, m3g_buffer::neon, buffer_reference);
+    log_line("M3G_PRIMITIVE_FILL schema=1 enabled="+std::to_string(buffers.enabled)+
+             " reference="+std::to_string(buffers.reference)+" default="+std::to_string(m3g_buffer::neon)+
+             " source="+fill_source+" observing="+std::to_string(buffers.observing));
+#if defined(J2ME_HOST_VITA)
+    log_line("M3G_BUFFER schema=1 neon="+std::to_string(m3g_buffer::neon)+
+             " target_copy="+std::to_string(buffers.target_copy)+" reference="+std::to_string(buffer_reference));
+    const bool audio_synth_reference = j2me_paths::root_entry_stat("audio-synth.reference.enable")==0;
+    const char* audio_synth_source = "marker";
+#elif defined(__SWITCH__)
+    const bool audio_synth_reference = stat("sdmc:/switch/j2me/audio-synth.reference.enable", &fill_marker)==0;
+    const char* audio_synth_source = "marker";
+#else
+    const bool audio_synth_reference = fill_env("J2ME_AUDIO_SYNTH_REFERENCE");
+    const char* audio_synth_source = "env";
+#endif
+    VMS_PLAT(g_audio).setFastSynth(!audio_synth_reference);
+    log_line("AUDIO_SYNTH schema=1 fast="+std::to_string(VMS_PLAT(g_audio).fastSynth()?1:0)+
+             " reference="+std::to_string(audio_synth_reference?1:0)+" source="+audio_synth_source);
+#if defined(J2ME_HOST_VITA)
+    const bool gc_threshold_reference = j2me_paths::root_entry_stat("gc-threshold.reference.enable")==0;
+    const bool interp_fast3_reference = j2me_paths::root_entry_stat("interpreter-fast3.reference.enable")==0;
+    const bool half_direct_reference = j2me_paths::root_entry_stat("m3g-half-direct.reference.enable")==0;
+    const char* batch3_source = "marker";
+    g_adaptive_gc_enabled = !gc_threshold_reference;
+#elif defined(__SWITCH__)
+    const bool gc_threshold_reference = stat("sdmc:/switch/j2me/gc-threshold.reference.enable", &fill_marker)==0;
+    const bool interp_fast3_reference = stat("sdmc:/switch/j2me/interpreter-fast3.reference.enable", &fill_marker)==0;
+    const bool half_direct_reference = stat("sdmc:/switch/j2me/m3g-half-direct.reference.enable", &fill_marker)==0;
+    const char* batch3_source = "marker";
+    g_adaptive_gc_enabled = false;
+#else
+    const bool gc_threshold_reference = fill_env("J2ME_GC_THRESHOLD_REFERENCE");
+    const bool interp_fast3_reference = fill_env("J2ME_INTERPRETER_FAST3_REFERENCE");
+    const bool half_direct_reference = fill_env("J2ME_M3G_HALF_DIRECT_REFERENCE");
+    const char* batch3_source = "env";
+    g_adaptive_gc_enabled = false;
+#endif
+    g_interpreter_fast3_reference = interp_fast3_reference;
+    m3g_row240::m3g_half_fused::direct_write_reference = half_direct_reference;
+#if defined(J2ME_HOST_VITA)
+    log_line("GC_THRESHOLD schema=1 adaptive="+std::to_string(g_adaptive_gc_enabled?1:0)+
+             " reference="+std::to_string(gc_threshold_reference?1:0)+
+             " obj_min=512 obj_max=16384 array_mib=16 source="+batch3_source);
+#else
+    log_line("GC_THRESHOLD schema=1 adaptive="+std::to_string(g_adaptive_gc_enabled?1:0)+
+             " reference="+std::to_string(gc_threshold_reference?1:0)+
+             " obj_min=256 obj_max=4096 array_mib=8 source="+batch3_source);
+#endif
+    log_line("INTERP_FAST3 schema=1 threaded="+std::to_string(g_interpreter_fast3_reference?0:1)+
+             " reference="+std::to_string(g_interpreter_fast3_reference?1:0)+
+             " source="+batch3_source);
+    log_line("M3G_HALF_DIRECT schema=1 direct="+std::to_string(m3g_row240::m3g_half_fused::direct_write_reference?0:1)+
+             " reference="+std::to_string(m3g_row240::m3g_half_fused::direct_write_reference?1:0)+
+             " source="+batch3_source);
+#if defined(J2ME_HOST_VITA)
+    const bool b4_ref_all = j2me_paths::root_entry_stat("m3g-batch4.reference.enable")==0;
+    const bool b4_clear_ref = b4_ref_all || j2me_paths::root_entry_stat("m3g-clear.reference.enable")==0;
+    const bool b4_near_ref = b4_ref_all || j2me_paths::root_entry_stat("m3g-nearclip.reference.enable")==0;
+    const bool b4_b208_ref = b4_ref_all || j2me_paths::root_entry_stat("m3g-base208.reference.enable")==0;
+    const bool b4_fe_ref = b4_ref_all || j2me_paths::root_entry_stat("m3g-frontend.reference.enable")==0;
+#elif defined(__SWITCH__)
+    const bool b4_ref_all = stat("sdmc:/switch/j2me/m3g-batch4.reference.enable", &fill_marker)==0;
+    const bool b4_clear_ref = b4_ref_all || stat("sdmc:/switch/j2me/m3g-clear.reference.enable", &fill_marker)==0;
+    const bool b4_near_ref = b4_ref_all || stat("sdmc:/switch/j2me/m3g-nearclip.reference.enable", &fill_marker)==0;
+    const bool b4_b208_ref = b4_ref_all || stat("sdmc:/switch/j2me/m3g-base208.reference.enable", &fill_marker)==0;
+    const bool b4_fe_ref = b4_ref_all || stat("sdmc:/switch/j2me/m3g-frontend.reference.enable", &fill_marker)==0;
+#else
+    const bool b4_ref_all = fill_env("J2ME_M3G_BATCH4_REFERENCE");
+    const bool b4_clear_ref = b4_ref_all || fill_env("J2ME_M3G_CLEAR_REFERENCE");
+    const bool b4_near_ref = b4_ref_all || fill_env("J2ME_M3G_NEARCLIP_REFERENCE");
+    const bool b4_b208_ref = b4_ref_all || fill_env("J2ME_M3G_BASE208_REFERENCE");
+    const bool b4_fe_ref = b4_ref_all || fill_env("J2ME_M3G_FRONTEND_REFERENCE");
+#endif
+    m3g_batch4::clear_enabled = !b4_clear_ref;
+    m3g_batch4::frontend_enabled = !b4_fe_ref;
+    m3g_submesh242::near_clip_enabled = !b4_near_ref && VMS_RS(g_m3g_submesh242_enabled);
+    m3g_submesh242::base208_enabled = !b4_b208_ref && VMS_RS(g_m3g_submesh242_enabled);
+    log_line("M3G_BATCH4 schema=1 clear="+std::to_string(m3g_batch4::clear_enabled?1:0)+
+             " near_clip="+std::to_string(m3g_submesh242::near_clip_enabled?1:0)+
+             " base208="+std::to_string(m3g_submesh242::base208_enabled?1:0)+
+             " frontend="+std::to_string(m3g_batch4::frontend_enabled?1:0)+
+             " frame_inline=16 source="+batch3_source);
+#if defined(J2ME_HOST_VITA)
+    const bool b5_ref_all = j2me_paths::root_entry_stat("m3g-batch5.reference.enable")==0;
+    const bool b5_leaf_ref = b5_ref_all || j2me_paths::root_entry_stat("leaf-batch5.reference.enable")==0;
+    const bool b5_scene_ref = b5_ref_all || j2me_paths::root_entry_stat("m3g-scene5.reference.enable")==0;
+    const bool b5_raster_ref = b5_ref_all || j2me_paths::root_entry_stat("m3g-raster5.reference.enable")==0;
+    const bool b5_chunk_fast_ref = b5_raster_ref || j2me_paths::root_entry_stat("m3g-chunk-fast.reference.enable")==0;
+    const bool b5_lit_ref = b5_scene_ref || j2me_paths::root_entry_stat("m3g-lit5.reference.enable")==0;
+    const bool b5_pick_ref = b5_scene_ref || j2me_paths::root_entry_stat("m3g-pick.reference.enable")==0;
+    const bool b5_anim_ref = b5_scene_ref || j2me_paths::root_entry_stat("m3g-animate.reference.enable")==0;
+    const bool b5_b208_fast_ref = b4_b208_ref || b5_ref_all || j2me_paths::root_entry_stat("m3g-base208-fast.reference.enable")==0;
+    const bool b5_neon_ref = b5_chunk_fast_ref || j2me_paths::root_entry_stat("m3g-neon-raster.reference.enable")==0;
+    const bool b5_par_raster_ref = b5_ref_all || j2me_paths::root_entry_stat("m3g-parallel-raster.reference.enable")==0;
+    const bool b5_qpar_ref = b5_par_raster_ref || j2me_paths::root_entry_stat("m3g-queue-parallel.reference.enable")==0;
+    const bool audio_m3g_pump_ref = j2me_paths::root_entry_stat("audio-m3g-pump.reference.enable")==0;
+#elif defined(__SWITCH__)
+    const bool b5_ref_all = stat("sdmc:/switch/j2me/m3g-batch5.reference.enable", &fill_marker)==0;
+    const bool b5_leaf_ref = b5_ref_all || stat("sdmc:/switch/j2me/leaf-batch5.reference.enable", &fill_marker)==0;
+    const bool b5_scene_ref = b5_ref_all || stat("sdmc:/switch/j2me/m3g-scene5.reference.enable", &fill_marker)==0;
+    const bool b5_raster_ref = b5_ref_all || stat("sdmc:/switch/j2me/m3g-raster5.reference.enable", &fill_marker)==0;
+    const bool b5_chunk_fast_ref = b5_raster_ref || stat("sdmc:/switch/j2me/m3g-chunk-fast.reference.enable", &fill_marker)==0;
+    const bool b5_lit_ref = b5_scene_ref || stat("sdmc:/switch/j2me/m3g-lit5.reference.enable", &fill_marker)==0;
+    const bool b5_pick_ref = b5_scene_ref || stat("sdmc:/switch/j2me/m3g-pick.reference.enable", &fill_marker)==0;
+    const bool b5_anim_ref = b5_scene_ref || stat("sdmc:/switch/j2me/m3g-animate.reference.enable", &fill_marker)==0;
+    const bool b5_b208_fast_ref = b4_b208_ref || b5_ref_all || stat("sdmc:/switch/j2me/m3g-base208-fast.reference.enable", &fill_marker)==0;
+    const bool b5_neon_ref = b5_chunk_fast_ref || stat("sdmc:/switch/j2me/m3g-neon-raster.reference.enable", &fill_marker)==0;
+    const bool b5_par_raster_ref = b5_ref_all || stat("sdmc:/switch/j2me/m3g-parallel-raster.reference.enable", &fill_marker)==0;
+    const bool b5_qpar_ref = b5_par_raster_ref || stat("sdmc:/switch/j2me/m3g-queue-parallel.reference.enable", &fill_marker)==0;
+    const bool audio_m3g_pump_ref = stat("sdmc:/switch/j2me/audio-m3g-pump.reference.enable", &fill_marker)==0;
+#else
+    const bool b5_ref_all = fill_env("J2ME_M3G_BATCH5_REFERENCE");
+    const bool b5_leaf_ref = b5_ref_all || fill_env("J2ME_LEAF_BATCH5_REFERENCE");
+    const bool b5_scene_ref = b5_ref_all || fill_env("J2ME_M3G_SCENE5_REFERENCE");
+    const bool b5_raster_ref = b5_ref_all || fill_env("J2ME_M3G_RASTER5_REFERENCE");
+    const bool b5_chunk_fast_ref = b5_raster_ref || fill_env("J2ME_M3G_CHUNK_FAST_REFERENCE");
+    const bool b5_lit_ref = b5_scene_ref || fill_env("J2ME_M3G_LIT5_REFERENCE");
+    const bool b5_pick_ref = b5_scene_ref || fill_env("J2ME_M3G_PICK_REFERENCE");
+    const bool b5_anim_ref = b5_scene_ref || fill_env("J2ME_M3G_ANIMATE_REFERENCE");
+    const bool b5_b208_fast_ref = b4_b208_ref || b5_ref_all || fill_env("J2ME_M3G_BASE208_FAST_REFERENCE");
+    const bool b5_neon_ref = b5_chunk_fast_ref || fill_env("J2ME_M3G_NEON_RASTER_REFERENCE");
+    const bool b5_par_raster_ref = b5_ref_all || fill_env("J2ME_M3G_PARALLEL_RASTER_REFERENCE");
+    const bool b5_qpar_ref = b5_par_raster_ref || fill_env("J2ME_M3G_QUEUE_PARALLEL_REFERENCE");
+    const bool audio_m3g_pump_ref = fill_env("J2ME_AUDIO_M3G_PUMP_REFERENCE");
+#endif
+    m3g_batch4::leaf5_enabled = !b5_leaf_ref;
+    m3g_batch4::scene5_enabled = !b5_scene_ref;
+    m3g_batch4::lit5_enabled = !b5_lit_ref;
+    m3g_batch4::pick_enabled = !b5_pick_ref;
+    m3g_batch4::animate_enabled = !b5_anim_ref;
+    m3g_submesh242::base208_fast_enabled = !b5_b208_fast_ref && m3g_submesh242::base208_enabled;
+    m3g_submesh242::parallel_raster_enabled = !b5_par_raster_ref;
+    m3g_submesh242::queue_parallel_enabled = !b5_qpar_ref;
+    m3g_row240::m3g_half_fused::batch5_raster_enabled = !b5_raster_ref;
+    m3g_row240::m3g_half_fused::batch5_chunk_fast_enabled = !b5_chunk_fast_ref;
+    m3g_row240::m3g_half_fused::neon_raster_enabled = !b5_neon_ref;
+    m3g_batch4::audio_pump_after_submesh = !audio_m3g_pump_ref;
+    log_line("M3G_BATCH5 schema=1 leaf="+std::to_string(m3g_batch4::leaf5_enabled?1:0)+
+             " scene="+std::to_string(m3g_batch4::scene5_enabled?1:0)+
+             " raster="+std::to_string(m3g_row240::m3g_half_fused::batch5_raster_enabled?1:0)+
+             " chunk_fast="+std::to_string(m3g_row240::m3g_half_fused::batch5_chunk_fast_enabled?1:0)+
+             " audio_m3g_pump="+std::to_string(m3g_batch4::audio_pump_after_submesh?1:0)+
+             " source="+batch3_source);
+    log_line("M3G_P1PERF schema=1 lit5="+std::to_string(m3g_batch4::lit5_enabled?1:0)+
+             " pick="+std::to_string(m3g_batch4::pick_enabled?1:0)+
+             " base208_fast="+std::to_string(m3g_submesh242::base208_fast_enabled?1:0)+
+             " neon_raster="+std::to_string(m3g_row240::m3g_half_fused::neon_raster_enabled?1:0)+
+             " envelope_skip="+std::to_string(VMS_RS(m3g_a2_backup).envelope_skip?1:0)+
+             " source="+batch3_source);
+    // Independent opt-in measurement is applied AFTER the built-in profile.
+    configure_m3g_p1b_diagnostics();
+    configure_p2_allocation_probe();
+    configure_p2_multiarray_census();
+    configure_p2_site_lifetime();
     log_line("M3G_STAGE242 geometry_native="+std::to_string(VMS_RS(g_m3g_mesh242_enabled))+" host_boundary="+std::to_string(VMS_RS(g_host_boundary242_enabled))+" max_skin_vertices=128 max_bones=256");
     log_line("M3G_STAGE241 sprite_native="+std::to_string(VMS_RS(g_m3g_sprite241_enabled))+" prep_native="+std::to_string(VMS_RS(g_m3g_prep241_enabled))+" completed_handoff="+std::to_string(VMS_EXEC(g_completed_paint241).enabled)+" float_batch="+std::to_string(VMS_EXEC(g_fast_float241_enabled))+" max_sprite_row=1024 max_prep_block=1024");
     log_line(std::string("M3G_STAGE version=")+kVer+" stage=0.2.81-p8-r3b texture_native="+std::to_string(VMS_RS(g_m3g_texture238_enabled))+
@@ -2582,6 +3173,7 @@ static void audio_render_desktop(size_t frames) {
 // Audio servicing never calls Java; it is also safe inside a long interpreter slice.
 static void audio_pump() {
     if(r4::state.active)return;
+    diag_probe::pump();
 #if defined(J2ME_HOST_SWITCH) || defined(J2ME_HOST_VITA)
     P7_SCOPE(AudioOut); // desktop has no audio output; its per-slice pump is not timed (mixing is, in Engine::render)
     if (VMS_PLAT(g_audio_sink).available()) {
@@ -2615,6 +3207,34 @@ static void audio_pump_frame() {
     if (R_FAILED(rc)) log_line("AUDIO output failure op="+std::string(VMS_PLAT(g_audio_sink).errorOperation())+" result="+std::to_string(rc));
 #endif
 }
+#if defined(J2ME_HOST_VITA)
+// Host/native boundaries only. No Java callback/end-event dispatch, no game-clock
+// mutation, and no concurrent Engine access from either native I/O worker.
+static bool g_vita_audio_refill_servicing = false;
+static void audio_refill_boundary() {
+    if(g_vita_audio_refill_servicing||g_vita_realtime.reference||r4::state.active||
+       VMS_EXEC(g_midlet_state)!=MidletState::Active||VMS_PLAT(g_host_frozen236)||
+       VMS_PLAT(g_host_paused)||!VMS_PLAT(g_audio_sink).available())return;
+    g_vita_audio_refill_servicing=true;
+    const Result rc=VMS_PLAT(g_audio_sink).refillBudgeted(VMS_PLAT(g_audio),
+        vita_realtime::Policy::RefillBudgetUs,vita_realtime::Policy::RefillBlocks);
+    g_vita_audio_refill_servicing=false;
+    if(R_FAILED(rc))log_line("AUDIO refill failure op="+std::string(VMS_PLAT(g_audio_sink).errorOperation())+" result="+std::to_string(rc));
+}
+static bool vita_diagnostic_step() {
+    const int64_t t0 = paint_clock_us();
+    audio_refill_boundary();
+    const int64_t t1 = paint_clock_us();
+    g_vita_diagnostic_budget.exclude(t1 - t0);
+    return g_vita_diagnostic_budget.allow(t1);
+}
+#endif
+static inline void audio_notify_activity() {
+#if defined(J2ME_HOST_VITA)
+    if (!r4::state.active && VMS_PLAT(g_audio_sink).available())
+        VMS_PLAT(g_audio_sink).notifyActivity();
+#endif
+}
 static void audio_suspend(bool paused) {
     if(r4::state.active){VMS_PLAT(g_audio).pause(paused);return;}
 #if defined(J2ME_HOST_SWITCH) || defined(J2ME_HOST_VITA)
@@ -2628,6 +3248,9 @@ static void audio_suspend(bool paused) {
 #endif
 }
 static void audio_reset() {
+#if defined(J2ME_HOST_VITA)
+    g_vita_audio_refill_servicing = false;
+#endif
 #if defined(J2ME_HOST_SWITCH) || defined(J2ME_HOST_VITA)
     if(VMS_PLAT(g_audio_sink).available()) {
         Result rc=VMS_PLAT(g_audio_sink).reset(VMS_PLAT(g_audio));
@@ -2956,7 +3579,7 @@ static void lifecycle_destroy(bool notify_only) {
     if(!notify_only && VMS_EXEC(g_midlet)) {
         if(Method* m=find_method(VMS_HEAP(g_heap)[VMS_EXEC(g_midlet)].cls,"__vmDestroy","()V",true))run(m,{Value::of_ref(VMS_EXEC(g_midlet))});
     }
-    stop_thread(3); VMS_EXEC(g_midlet_state)=MidletState::Destroyed;
+    stop_thread(3); VMS_EXEC(g_midlet_state)=MidletState::Destroyed; g_lifecycle_destroyed_stopped=true;
     VMS_EXEC(g_midlet)=VMS_RS(g_current)=VMS_RS(g_display)=0;
     log_line(std::string("LIFECYCLE destroyed source=")+(notify_only?"notifyDestroyed":"host"));
     if(notify_only) {   // 0.2.112 F2: the MIDlet ended itself; the host menu shows one neutral hint line
@@ -3259,6 +3882,7 @@ static void repaint_current() {
     VMS_EXEC(g_repaint_owner_ref) = 0;
     VMS_EXEC(g_repaint_yield_canvas)=VMS_EXEC(g_repaint_owner_yields)=0;VMS_EXEC(g_repaint_yield_handoff)=false;
     const int64_t paint_started_us = speed_begin_frame(frame_owner);
+    const uint64_t paint_ops_started=VMS_EXEC(g_fast_ops)+VMS_EXEC(g_slow_ops);
     p8_paint_begin();
     p1_paint_start();
     S0_HOOK(s0_paint_begin());
@@ -3281,6 +3905,8 @@ static void repaint_current() {
     if(r4::state.active)++r4::state.paints;else VMS_EXEC(g_completed_paint241).painted(paint_finished_us-paint_started_us);
     if(VMS_EXEC(g_runtime_profile).end_paint(paint_token,paint_finished_us))
         VMS_RS(g_paint_stats).completed(paint_finished_us-paint_started_us);
+    VMS_RS(g_paint_stats).paint_ops((VMS_EXEC(g_fast_ops)+VMS_EXEC(g_slow_ops))-paint_ops_started);
+    if(VMS_EXEC(g_timing_on))VMS_EXEC(g_paint_sum_us)+=uint64_t(paint_finished_us-paint_started_us);
     speed_note_paint(paint_started_us, frame_owner);
     speed_frame_wait_painted(frame_owner,canvas,wait_request);
     if (!r4::state.active && VMS_EXEC(g_can_suspend) && (VMS_EXEC(g_completed_paint241).exhausted() ||
@@ -3292,9 +3918,45 @@ static void repaint_current() {
     gc_safepoint(GcPoint::Paint);
 }
 static bool read_whole(const std::string& path, std::vector<uint8_t>& out) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return false;
-    out.assign(std::istreambuf_iterator<char>(in), {});
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+#if defined(J2ME_HOST_VITA)
+    constexpr size_t kMaxBytes = 64u * 1024u * 1024u;
+#else
+    constexpr size_t kMaxBytes = 256u * 1024u * 1024u;
+#endif
+    std::vector<uint8_t> buf;
+    if (std::fseek(f, 0, SEEK_END) == 0) {
+        const long sz = std::ftell(f);
+        if (sz >= 0 && std::fseek(f, 0, SEEK_SET) == 0) {
+            const size_t expected = size_t(sz);
+            if (expected > kMaxBytes) { std::fclose(f); return false; }
+            buf.resize(expected);
+            size_t got = 0;
+            while (got < expected) {
+                const size_t n = std::fread(buf.data() + got, 1, expected - got, f);
+                if (n == 0) break;
+                got += n;
+            }
+            const bool ok = !std::ferror(f) && got == expected;
+            std::fclose(f);
+            if (!ok) return false;
+            out.swap(buf);
+            return true;
+        }
+        std::clearerr(f);
+        (void)std::fseek(f, 0, SEEK_SET);
+    }
+    uint8_t chunk[32768];
+    size_t n;
+    while ((n = std::fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        if (n > kMaxBytes - buf.size()) { std::fclose(f); return false; }
+        buf.insert(buf.end(), chunk, chunk + n);
+    }
+    const bool ok = !std::ferror(f);
+    std::fclose(f);
+    if (!ok) return false;
+    out.swap(buf);
     return true;
 }
 static uint32_t crc32(const uint8_t* data, size_t n);
@@ -3318,6 +3980,11 @@ static bool unzip(const std::vector<uint8_t>& zip, std::unordered_map<std::strin
     if(count==0xffff)return fail("zip ZIP64 unsupported");
     size_t pos=ru32le(&zip[eocd+16]);
     std::unordered_map<std::string,std::vector<uint8_t>> extracted;
+#if J2ME_HOST_VITA
+    // Refuse ZIP bombs before allocation on Vita's fixed 192 MiB heap.
+    if(count>8192)return fail("zip exceeds Vita entry budget");
+    size_t expanded_bytes=0;
+#endif
     for(unsigned entry=0;entry<count;++entry) {
         if(pos>eocd || eocd-pos<46 || ru32le(&zip[pos])!=0x02014b50)return fail("zip central header truncated");
         uint16_t flags=ru16le(&zip[pos+8]),method=ru16le(&zip[pos+10]);
@@ -3337,6 +4004,11 @@ static bool unzip(const std::vector<uint8_t>& zip, std::unordered_map<std::strin
         size_t data=local+30+ln+le;
         if(csize>central-data)return fail("zip data truncated: "+name);
         // Central sizes locate data; descriptors may have either 12 or 16 bytes.
+#if J2ME_HOST_VITA
+        if(usize>16u*1024u*1024u || usize>64u*1024u*1024u-expanded_bytes)
+            return fail("zip exceeds Vita expanded resource budget: "+name);
+        expanded_bytes+=usize;
+#endif
         std::vector<uint8_t> raw;
         if(method==0) {
             if(csize!=usize)return fail("zip stored size mismatch: "+name);
@@ -3573,12 +4245,16 @@ static void launch_class(const std::string& main, const std::string& suite = "",
     std::vector<char>().swap(VMS_HEAP(g_gc_mark_scratch));
     std::vector<int>().swap(VMS_HEAP(g_gc_work_scratch));
     VMS_CL(g_classes).clear(); VMS_CL(g_class_index).clear();
+    m3g_field_cache::clear();
+    m3g_span239::clear_unit_cache();
     resver::bump_epoch(); // P2.5: launch/suite switch invalidates every ResourceKey
     p7::pool().epoch_clear(resver::g_epoch); p7::counters_reset(); p8_caught_reset(); // P7.2 / P8.2
+    p2_site_heap_replaced();
     VMS_HEAP(g_heap).assign(1, Obj{}); VMS_HEAP(g_free).clear();
+    p2_probe_heap_replaced();
     VMS_DIAG(g_exception_traces).clear();
     VMS_HEAP(g_array_payload_live) = VMS_HEAP(g_array_payload_peak) = VMS_HEAP(g_array_alloc_since_gc) = 0;
-    VMS_HEAP(g_gc_array_refs_scanned) = VMS_HEAP(g_gc_cycles) = 0; VMS_HEAP(g_alloc_since) = 0;
+    VMS_HEAP(g_gc_array_refs_scanned) = VMS_HEAP(g_gc_cycles) = 0; VMS_HEAP(g_alloc_since) = 0; VMS_HEAP(g_gc_last_live) = 0;
     VMS_RS(g_gfx_color).clear(); VMS_RS(g_gfx_target).clear(); VMS_RS(g_gfx_tx).clear(); VMS_RS(g_gfx_ty).clear(); VMS_RS(g_clip).clear();
     VMS_RS(g_current) = 0; VMS_RS(g_display) = 0; VMS_EXEC(g_midlet) = 0; VMS_RS(g_paint_serial) = 0;
     if ((int)VMS_RS(g_fb).size() != VMS_RS(g_screen_w) * VMS_RS(g_screen_h) * 3) VMS_RS(g_fb).assign((size_t)VMS_RS(g_screen_w) * VMS_RS(g_screen_h) * 3, 0x20);
@@ -3684,13 +4360,27 @@ static void dispatch_key(int code, bool release) {
     if (!release && !VMS_EXEC(g_thread_live)) repaint_current();
 }
 static uint32_t crc32(const uint8_t* data, size_t n) {
+    static uint32_t table[256];
+    static bool ready = false;
+    if (!ready) {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xedb88320u & -(c & 1));
+            table[i] = c;
+        }
+        ready = true;
+    }
     uint32_t c = 0xffffffffu;
-    for (size_t i = 0; i < n; ++i) { c ^= data[i]; for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xedb88320u & -(c & 1)); }
+    for (size_t i = 0; i < n; ++i) c = table[(c ^ data[i]) & 0xffu] ^ (c >> 8);
     return ~c;
 }
 static uint32_t adler32(const uint8_t* data, size_t n) {
     uint32_t a = 1, b = 0;
-    for (size_t i = 0; i < n; ++i) { a = (a + data[i]) % 65521; b = (b + a) % 65521; }
+    for (size_t off = 0; off < n;) {
+        const size_t end = std::min(n, off + size_t(5552));
+        while (off < end) { a += data[off++]; b += a; }
+        a %= 65521u; b %= 65521u;
+    }
     return (b << 16) | a;
 }
 static void write_png(const std::string& path, const std::vector<uint8_t>& rgb, int w, int h) {
@@ -3733,13 +4423,63 @@ static void write_png(const std::string& path, const std::vector<uint8_t>& rgb, 
 #ifdef __SWITCH__
 static void report_cpu_clock(bool force);
 #endif
-// P8.7: per-second stats block (CONT summary … PREPSTAT). Default every 10s; p1-stat.enable / J2ME_P1_STAT=1 → 1s.
+static void emit_loading_runtime_stats() {
+    const auto loading_counts = loading_intrinsics_stats();
+    log_line("STRINGHASHSTATS schema=1 scope=process_cumulative enabled=" + std::to_string(string_hash_intrinsics_enabled()) +
+        " hits=" + std::to_string(loading_counts.hits[LoadingStringHash]) +
+        " fallbacks=" + std::to_string(loading_counts.fallbacks[LoadingStringHash]) +
+        " bytes=" + std::to_string(loading_counts.hash_bytes) +
+        " units=" + std::to_string(loading_counts.hash_units) + " not_CPU_time=1");
+    log_line("LOADINGSTATS schema=1 scope=process_cumulative enabled=" + std::to_string(loading_intrinsics_enabled()) +
+        " replace=" + std::to_string(loading_counts.hits[LoadingReplace]) +
+        " utf=" + std::to_string(loading_counts.hits[LoadingReadUTF]) +
+        " utf_static=" + std::to_string(loading_counts.hits[LoadingReadUTFStatic]) +
+        " fully=" + std::to_string(loading_counts.hits[LoadingReadFully]) +
+        " fully_range=" + std::to_string(loading_counts.hits[LoadingReadFullyRange]) +
+        " fallback_replace=" + std::to_string(loading_counts.fallbacks[LoadingReplace]) +
+        " fallback_utf=" + std::to_string(loading_counts.fallbacks[LoadingReadUTF]) +
+        " fallback_utf_static=" + std::to_string(loading_counts.fallbacks[LoadingReadUTFStatic]) +
+        " fallback_fully=" + std::to_string(loading_counts.fallbacks[LoadingReadFully]) +
+        " fallback_fully_range=" + std::to_string(loading_counts.fallbacks[LoadingReadFullyRange]) +
+        " utf_bytes=" + std::to_string(loading_counts.utf_bytes) +
+        " fully_bytes=" + std::to_string(loading_counts.fully_bytes) +
+        " replace_bytes=" + std::to_string(loading_counts.replace_bytes) + " not_CPU_time=1");
+    log_line("LOGCOST schema=1 main_log_us="+std::to_string(j2melog::main_us_snapshot())+" drops="+std::to_string(j2melog::g_drops)+" shed="+std::to_string(j2melog::g_shed)+" bytes="+std::to_string(j2melog::g_bytes)+" sync="+std::string(j2melog::g_sync?"1":"0"));
+}
+static void drain_runtime_stat_windows(bool audio=true) {
+    // silent drain of the same windows the log path would consume
+    (void)VMS_RS(g_graphics_profile).take_global();
+    (void)VMS_RS(g_graphics_profile).take();
+#if defined(J2ME_HOST_SWITCH) || defined(J2ME_HOST_VITA)
+    if(audio)(void)VMS_PLAT(g_audio_sink).takeStats();
+#endif
+    VMS_PLAT(g_present_stats)={};
+    (void)VMS_RS(g_frame_metrics).take();
+    VMS_HEAP(g_frame_buffer_pool).reset_counters();
+    VMS_EXEC(g_fast_ops)=VMS_EXEC(g_fast_blocks)=VMS_EXEC(g_slow_ops)=VMS_EXEC(g_fast_float241_ops)=0;
+    VMS_RS(g_decoded_images).reset_counters();VMS_RS(g_png_fast)=VMS_RS(g_png_fallback)=VMS_RS(g_image_decode_us)=VMS_RS(g_image_copy_us)=0;
+    VMS_NATIVE(g_library_indexes).reset_stats();VMS_NATIVE(g_library_leaf_calls)=0;
+    VMS_EXEC(g_poll_calls)=VMS_EXEC(g_poll_gate_reads)=VMS_EXEC(g_poll_waits)=VMS_EXEC(g_poll_wait_us)=0;
+    VMS_EXEC(g_sleep_wait_us)=VMS_EXEC(g_sleep_calls)=0; VMS_EXEC(g_invoke_us)=VMS_EXEC(g_invoke_calls)=VMS_EXEC(g_invoke_pre_us)=0; VMS_EXEC(g_bridge_us)=VMS_EXEC(g_bridge_calls)=0; VMS_EXEC(g_bridge_inpaint_us)=VMS_EXEC(g_bridge_outpaint_us)=0; VMS_EXEC(g_op_hist)=op_hist_table{};VMS_EXEC(g_service_us)=VMS_EXEC(g_service_calls)=VMS_EXEC(g_paint_sum_us)=0; VMS_EXEC(g_bridge_top)=bridge_top_table{};
+    VMS_EXEC(g_speed_budget_window_frames)=VMS_EXEC(g_speed_group_timeouts)=0;
+    VMS_EXEC(g_speed_slept_us)=VMS_EXEC(g_speed_cut_us)=VMS_EXEC(g_speed_add_us)=0; VMS_EXEC(g_pace_aligns)=0;
+    g_frame_sleep_stats={};
+    VMS_PLAT(g_audio_event_suppressed)=0;
+}
+#if defined(J2ME_HOST_VITA)
+#include "vita/realtime_stats.inc"
+#endif
+// Vita light core and the explicit M3G probe report every 1s. Other hosts keep
+// their original 10s default unless p1-stat.enable / J2ME_P1_STAT=1 requests 1s.
 // Always drains the 1s paint/wake windows so counters do not grow when we skip logging.
 static bool p1_stat_every_1s(){
+    if(p2_multi::state.enabled) return true;
+    if(p2_alloc::state.enabled) return true;
+    if(m3g_row240::stats.p1b.enabled) return true;
 #ifdef __SWITCH__
     struct stat st{}; return stat("sdmc:/switch/j2me/p1-stat.enable",&st)==0;
 #elif defined(J2ME_HOST_VITA)
-    return true; // Always emit periodic stats on Vita to diagnostic profile bottlenecks
+    return true; // Lightweight core windows; full diagnostics require explicit opt-in.
 #else
     const char* e=std::getenv("J2ME_P1_STAT"); return e&&std::strcmp(e,"1")==0;
 #endif
@@ -3749,7 +4489,14 @@ static void maybe_emit_runtime_stats(){
     if(!VMS_RS(g_paint_stats).ready(stats_now_us)) return;
     static int64_t s_last_emit_us=0; static bool s_cfg=false; static bool s_every1=false;
     if(!s_cfg){ s_cfg=true; s_every1=p1_stat_every_1s();
-        log_line(std::string("P1STAT_CONFIG period_s=")+(s_every1?"1":"10")+" enable=p1-stat.enable"); }
+        log_line(std::string("P1STAT_CONFIG period_s=")+(s_every1?"1":"10")+
+#if defined(J2ME_HOST_VITA)
+            " enable=vita-diagnostics.enable mode="+(g_vita_realtime.reference?"reference":g_vita_realtime.full?"full":"light")+
+            " full_budget_us="+std::to_string(g_vita_realtime.reference?0:vita_realtime::Policy::DiagnosticBudgetUs)+" budget_kind=cooperative_between_families");
+#else
+            " enable="+std::string(p2_multi::state.enabled?"p2-multiarray-opt_in":p2_alloc::state.enabled?"p2-allocation-opt_in":m3g_row240::stats.p1b.enabled?"m3g-p1b-opt_in":"p1-stat.enable"));
+#endif
+    }
     const int64_t period_us=s_every1?1000000:10000000;
     const bool emit=(s_last_emit_us==0)||(stats_now_us-s_last_emit_us>=period_us);
     const PaintStatsWindow stats=VMS_RS(g_paint_stats).take(stats_now_us,VMS_RS(g_game_frames));
@@ -3762,33 +4509,185 @@ static void maybe_emit_runtime_stats(){
     const auto work=VMS_EXEC(g_runtime_profile).take();
 #if defined(J2ME_HOST_VITA)
     const auto vita_delivery=g_vita_delivery.take();
+    const auto vita_audio_stats=VMS_PLAT(g_audio_sink).takeStats();
     const auto vita_audio=VMS_PLAT(g_audio_sink).takeDiagnostics();
 #endif
     if(!emit){
-        // silent drain of the same windows the log path would consume
-        (void)VMS_RS(g_graphics_profile).take_global();
-        (void)VMS_RS(g_graphics_profile).take();
-#if defined(J2ME_HOST_SWITCH) || defined(J2ME_HOST_VITA)
-        (void)VMS_PLAT(g_audio_sink).takeStats();
-#endif
-        VMS_PLAT(g_present_stats)={};
-        (void)VMS_RS(g_frame_metrics).take();
-        VMS_HEAP(g_frame_buffer_pool).reset_counters();
-        VMS_EXEC(g_fast_ops)=VMS_EXEC(g_fast_blocks)=VMS_EXEC(g_slow_ops)=VMS_EXEC(g_fast_float241_ops)=0;
-        VMS_RS(g_decoded_images).reset_counters();VMS_RS(g_png_fast)=VMS_RS(g_png_fallback)=VMS_RS(g_image_decode_us)=VMS_RS(g_image_copy_us)=0;
-        VMS_NATIVE(g_library_indexes).reset_stats();VMS_NATIVE(g_library_leaf_calls)=0;
-        VMS_EXEC(g_poll_calls)=VMS_EXEC(g_poll_gate_reads)=VMS_EXEC(g_poll_waits)=VMS_EXEC(g_poll_wait_us)=0;
-        VMS_EXEC(g_speed_budget_window_frames)=VMS_EXEC(g_speed_group_timeouts)=0;
-        VMS_EXEC(g_speed_slept_us)=VMS_EXEC(g_speed_cut_us)=VMS_EXEC(g_speed_add_us)=0; VMS_EXEC(g_pace_aligns)=0;
-        g_frame_sleep_stats={};
-        VMS_PLAT(g_audio_event_suppressed)=0;
+        drain_runtime_stat_windows();
         return;
     }
     s_last_emit_us=stats_now_us;
+#if defined(J2ME_HOST_VITA)
+    // R91: same-window frame budget. Every field below is a window delta so the
+    // records can be compared without pairing cumulative lines, which R89 showed
+    // cannot be done safely. paint_us is the canvas paint callback time in this
+    // same window; half_* are the sampled half-path phases scaled by the caller
+    // using half_successes/half_sampled_successes.
+    if(VMS_EXEC(g_timing_on)){
+        static uint64_t s_last_paint=0,s_last_half=0,s_last_sampled=0,s_last_prep=0,
+                        s_last_scratch=0,s_last_raster=0,s_last_commit=0,s_last_ops=0;
+        auto delta=[](uint64_t now,uint64_t& last){const uint64_t d=now>=last?now-last:now;last=now;return d;};
+        const auto& p1b=m3g_row240::stats.p1b;
+        const uint64_t half=p1b.enabled?p1b.half.successes:0;
+        const uint64_t sampled=p1b.enabled?p1b.half.sampled_successes:0;
+        const uint64_t prep=p1b.enabled?p1b.half.sample_prepare_us:0;
+        const uint64_t scratch=p1b.enabled?p1b.half.sample_scratch_us:0;
+        const uint64_t raster=p1b.enabled?p1b.half.sample_raster_us:0;
+        const uint64_t commit=p1b.enabled?p1b.half.sample_commit_us:0;
+        const uint64_t ops=VMS_EXEC(g_fast_ops)+VMS_EXEC(g_slow_ops);
+        const uint64_t d_half=delta(half,s_last_half),d_sampled=delta(sampled,s_last_sampled);
+        const uint64_t d_prep=delta(prep,s_last_prep),d_scratch=delta(scratch,s_last_scratch);
+        const uint64_t d_raster=delta(raster,s_last_raster),d_commit=delta(commit,s_last_commit);
+        const uint64_t d_ops=delta(ops,s_last_ops);
+        static uint64_t s_last_paint_ops=0;
+        const uint64_t d_paint_ops=delta(stats.ops_in_paint,s_last_paint_ops);
+        const uint64_t d_paint=delta((uint64_t)std::max<int64_t>(0,stats.paint_us),s_last_paint);
+        static uint64_t l_poll_us=0, l_poll=0;
+        const uint64_t n_poll_us=VMS_EXEC(g_poll_wait_us), n_poll=VMS_EXEC(g_poll_waits);
+        const uint64_t d_poll_us=n_poll_us>=l_poll_us?n_poll_us-l_poll_us:n_poll_us;
+        const uint64_t d_poll=n_poll>=l_poll?n_poll-l_poll:n_poll;
+        l_poll_us=n_poll_us; l_poll=n_poll;
+        // R93: Thread.sleep wait accounting (see src/threading.h). sleep_wait_us is
+        // the wall time the scheduler handed to each sleep, not the request.
+        static uint64_t l_sleep_us=0, l_sleep=0;
+        const uint64_t n_sleep_us=VMS_EXEC(g_sleep_wait_us), n_sleep=VMS_EXEC(g_sleep_calls);
+        const uint64_t d_sleep_us=n_sleep_us>=l_sleep_us?n_sleep_us-l_sleep_us:n_sleep_us;
+        const uint64_t d_sleep=n_sleep>=l_sleep?n_sleep-l_sleep:n_sleep;
+        l_sleep_us=n_sleep_us; l_sleep=n_sleep;
+        static uint64_t l_bridge_us=0,l_bridge_calls=0;
+        const uint64_t n_bridge_us=VMS_EXEC(g_bridge_us),n_bridge_calls=VMS_EXEC(g_bridge_calls);
+        const uint64_t d_bridge_us=n_bridge_us>=l_bridge_us?n_bridge_us-l_bridge_us:n_bridge_us;
+        const uint64_t d_bridge_calls=n_bridge_calls>=l_bridge_calls?n_bridge_calls-l_bridge_calls:n_bridge_calls;
+        l_bridge_us=n_bridge_us; l_bridge_calls=n_bridge_calls;
+        static uint64_t l_bridge_in=0,l_bridge_out=0;
+        const uint64_t n_bridge_in=VMS_EXEC(g_bridge_inpaint_us),n_bridge_out=VMS_EXEC(g_bridge_outpaint_us);
+        const uint64_t d_bridge_in=n_bridge_in>=l_bridge_in?n_bridge_in-l_bridge_in:n_bridge_in;
+        const uint64_t d_bridge_out=n_bridge_out>=l_bridge_out?n_bridge_out-l_bridge_out:n_bridge_out;
+        l_bridge_in=n_bridge_in; l_bridge_out=n_bridge_out;
+        static uint64_t l_service=0,l_service_calls=0,l_paint_sum=0;
+        const uint64_t n_service=VMS_EXEC(g_service_us),n_service_calls=VMS_EXEC(g_service_calls),n_paint_sum=VMS_EXEC(g_paint_sum_us);
+        const uint64_t d_service=n_service>=l_service?n_service-l_service:n_service;
+        const uint64_t d_service_calls=n_service_calls>=l_service_calls?n_service_calls-l_service_calls:n_service_calls;
+        const uint64_t d_paint_sum=n_paint_sum>=l_paint_sum?n_paint_sum-l_paint_sum:n_paint_sum;
+        l_service=n_service; l_service_calls=n_service_calls; l_paint_sum=n_paint_sum;
+        static uint64_t l_invoke_us=0,l_invoke_calls=0,l_invoke_pre=0;
+        const uint64_t n_invoke_us=VMS_EXEC(g_invoke_us),n_invoke_calls=VMS_EXEC(g_invoke_calls),n_invoke_pre=VMS_EXEC(g_invoke_pre_us);
+        const uint64_t d_invoke_us=n_invoke_us>=l_invoke_us?n_invoke_us-l_invoke_us:n_invoke_us;
+        const uint64_t d_invoke_calls=n_invoke_calls>=l_invoke_calls?n_invoke_calls-l_invoke_calls:n_invoke_calls;
+        const uint64_t d_invoke_pre=n_invoke_pre>=l_invoke_pre?n_invoke_pre-l_invoke_pre:n_invoke_pre;
+        l_invoke_us=n_invoke_us; l_invoke_calls=n_invoke_calls; l_invoke_pre=n_invoke_pre;
+        std::string line="M3GFRAMEBUDGET schema=10 window_ms="+std::to_string(stats.elapsed_us/1000.0)+
+            " canvas_paints="+std::to_string(stats.canvas_paints)+
+            " paint_us="+std::to_string(d_paint)+
+            " paint_max_us="+std::to_string(stats.paint_max_us)+
+            " ops_in_paint="+std::to_string(d_paint_ops)+
+            " fast_ops="+std::to_string(d_ops)+
+            " half_successes="+std::to_string(d_half)+
+            " half_sampled_successes="+std::to_string(d_sampled)+
+            " sample_prepare_us="+std::to_string(d_prep)+
+            " sample_scratch_us="+std::to_string(d_scratch)+
+            " sample_raster_us="+std::to_string(d_raster)+
+            " sample_commit_us="+std::to_string(d_commit)+
+            " poll_wait_us="+std::to_string(d_poll_us)+
+            " poll_waits="+std::to_string(d_poll)+
+            " sleep_wait_us="+std::to_string(d_sleep_us)+
+            " sleep_calls="+std::to_string(d_sleep)+
+            " invoke_us="+std::to_string(d_invoke_us)+
+            " invoke_calls="+std::to_string(d_invoke_calls)+" invoke_pre_us="+std::to_string(d_invoke_pre)+
+            " bridge_us="+std::to_string(d_bridge_us)+
+            " bridge_calls="+std::to_string(d_bridge_calls)+
+            " bridge_inpaint_us="+std::to_string(d_bridge_in)+
+            " bridge_outpaint_us="+std::to_string(d_bridge_out)+
+            " service_us="+std::to_string(d_service)+" service_calls="+std::to_string(d_service_calls)+
+            " paint_sum_us="+std::to_string(d_paint_sum)+
+            " scope=window_delta_same_window_as_paint clock=wall_not_CPU poll_wait=poll_gate_sleep_only sleep_wait=thread_sleep_scheduler_wait"
+            " ops=interpreter_dispatch_only"
+            " ops_scale=successes_over_sampled_successes not_frame_rate=1 performance_certified=0";
+        log_line(line);
+        {
+            std::string top="M3GBRIDGETOP schema=1 n="+std::to_string(VMS_EXEC(g_bridge_top).n)+
+                " other_us="+std::to_string(VMS_EXEC(g_bridge_top).other_us)+
+                " aggregation=window_reset_with_poll_counters clock=wall_not_CPU performance_certified=0";
+            for (int i = 0; i < VMS_EXEC(g_bridge_top).n; ++i) {
+                const Method* bm = reinterpret_cast<const Method*>(VMS_EXEC(g_bridge_top).key[i]);
+                top += " t"+std::to_string(i+1)+"="+(bm?bm->name:std::string("?"))+
+                    ":"+std::to_string(bm?bm->class_id:-1)+
+                    ":"+std::to_string(VMS_EXEC(g_bridge_top).us[i])+
+                    ":"+std::to_string(VMS_EXEC(g_bridge_top).calls[i]);
+            }
+            log_line(top);
+        }
+        {
+            // R111: per-opcode dispatch histogram (window delta). Diagnostic only.
+            static uint32_t s_last_ops[256] = {};
+            const uint32_t* hist = VMS_EXEC(g_op_hist).c;
+            uint32_t delta[256];
+            uint64_t total = 0;
+            for (int i = 0; i < 256; ++i) { const uint32_t cur = hist[i]; delta[i] = (cur >= s_last_ops[i]) ? (cur - s_last_ops[i]) : cur; s_last_ops[i] = cur; total += delta[i]; }
+            std::vector<std::pair<uint32_t,int>> top;
+            top.reserve(256);
+            for (int i = 0; i < 256; ++i) if (delta[i]) top.push_back({delta[i], i});
+            std::sort(top.begin(), top.end(), [](const std::pair<uint32_t,int>& a, const std::pair<uint32_t,int>& b){ return a.first > b.first; });
+            std::string line = "M3GOPHIST schema=1 total=" + std::to_string(total) + " window_delta=1 clock=none performance_certified=0";
+            for (size_t k = 0; k < top.size() && k < 8; ++k)
+                line += " op" + std::to_string(top[k].second) + "=" + std::to_string(top[k].first);
+            log_line(line);
+        }
+    }
+#endif
+    report_p2_allocation_probe(); // scalar opt-in, common light/full, BEFORE any optional-family budget
+    report_p2_multiarray_census(); // independent bounded case197-only observer; four rows maximum
+#if defined(J2ME_HOST_VITA)
+    // Route-independent cost line. The light stats path is the device default and
+    // returns before the full-path block below, which is why the first physical
+    // diag round had no M3GCOST lines at all.
+    {
+        std::string diag_cost="M3GCOST schema=2";
+        diag_probe::window_report(diag_cost);
+        if(diag_cost.size()>strlen("M3GCOST schema=2")) {
+            diag_cost += " sub242_enabled=" + std::to_string(VMS_RS(g_m3g_submesh242_enabled));
+            diag_cost += " sub_calls=" + std::to_string(m3g_submesh242::calls);
+            diag_cost += " sub_tris=" + std::to_string(m3g_submesh242::triangles);
+            diag_cost += " sub_culled=" + std::to_string(m3g_submesh242::culled);
+            diag_cost += " sub_declines=" + std::to_string(m3g_submesh242::declines);
+            diag_cost += " sub_near=" + std::to_string(m3g_submesh242::near_clip);
+            diag_cost += " sub_pool=" + std::to_string(m3g_submesh242::pool_short);
+            diag_cost += " sub_raster_att=" + std::to_string(m3g_submesh242::raster_attempts);
+            diag_cost += " sub_raster_draws=" + std::to_string(m3g_submesh242::raster_draws);
+            diag_cost += " sub_raster_decl=" + std::to_string(m3g_submesh242::raster_declines);
+            log_line(diag_cost+" scope=window_wall includes_alloc_scratch_raster_commit=1 sampled_phases_are_subset=1 native_scope=vm_thread_only sub242_scope=process_cumulative");
+        }
+    }
+    audio_refill_boundary();
+    const int64_t report_began=paint_clock_us();
+    if(!g_vita_realtime.full) {
+        emit_vita_runtime_light(stats,window_presents,wake,work,vita_delivery,vita_audio,vita_audio_stats);
+        if(m3g_batch4::stats.submesh_hits||m3g_submesh242::calls) {
+            m3g_submesh242::report();
+            m3g_batch4::report();
+        }
+        emit_loading_runtime_stats();
+        drain_runtime_stat_windows(false);
+        emit_vita_realtime_observation(vita_audio,report_began,false,0,0);
+        audio_refill_boundary();
+        return;
+    }
+    g_vita_diagnostic_budget.begin(report_began,g_vita_realtime.reference);
+    // Core frame evidence is never deferred with optional full diagnostic families.
+    report_frame_window(stats.elapsed_us);
+    report_m3g_p1b_diagnostics();
+    report_m3g_primitive_fill();
+    m3g_submesh242::report();
+    m3g_batch4::report();
+#endif
 #ifdef __SWITCH__
     report_cpu_clock(false);
 #endif
+#if defined(J2ME_HOST_VITA)
+    if(vita_diagnostic_step())p1_report();
+#else
     p1_report();
+#endif
     char schedule[640];
     std::snprintf(schedule,sizeof(schedule),"SCHEDSTAT sleep_wakes=%llu wake_late_avg_ms=%.3f wake_late_max_ms=%llu near_waits=%llu near_wait_ms_sum=%.3f near_wait_max_ms=%.3f wake_late_3ms_count=%llu deferred_wakes=%llu extended_waits=%llu budget_cap_min_ms=%d budget_cap_max_ms=%d recent_work_ms=%.3f recent_submit_ms=%.3f mode=budgeted-near-wake",
         (unsigned long long)wake.sleep_wakes,wake.sleep_wakes?double(wake.wake_late_ms)/wake.sleep_wakes:0.0,
@@ -3821,7 +4720,7 @@ static void maybe_emit_runtime_stats(){
         " output_successes="+std::to_string(vita_audio.output_successes)+" output_errors="+std::to_string(vita_audio.output_errors)+
         " errors="+std::to_string(vita_audio.errors)+" throttle_skips="+std::to_string(vita_audio.throttle_skips)+
         " idle_skips="+std::to_string(vita_audio.idle_skips)+
-        " scope=window_wall render_and_output_in_pump=1 output_errors_in_errors=1 may_overlap_paint=1");
+        " scope=window_wall render_and_output_in_pump=0 output_worker_parallel=1 render_in_pump=1 output_errors_in_errors=1 may_overlap_paint=1");
     log_line("VITAPRESENT schema=1 calls="+std::to_string(VMS_PLAT(g_present_stats).count)+
         " total_us="+std::to_string(VMS_PLAT(g_present_stats).total_us)+
         " upload_us="+std::to_string(VMS_PLAT(g_present_stats).prepare_us)+
@@ -3830,7 +4729,11 @@ static void maybe_emit_runtime_stats(){
         " max_us="+std::to_string(VMS_PLAT(g_present_stats).max_us)+
         " scope=window_wall swap_not_GPU_only_wait=1 stages_in_total=1");
 #endif
+#if defined(J2ME_HOST_VITA)
+    if(vita_diagnostic_step())report_optimization_window(stats.elapsed_us,work);
+#else
     report_optimization_window(stats.elapsed_us,work);
+#endif
     const auto global=VMS_RS(g_graphics_profile).take_global();
     char global_line[640];
     std::snprintf(global_line,sizeof(global_line),"GFXGLOBAL native_calls=%llu offscreen_calls=%llu sampled_calls=%llu sampled_offscreen_calls=%llu raster_calls=%llu native_ms=%.3f offscreen_ms=%.3f raster_ms=%.3f scope=outer_native_calls sample_rate=1/64 raster_in_native=1 offscreen_in_native=1",
@@ -3846,7 +4749,11 @@ static void maybe_emit_runtime_stats(){
         graphics.image_native_ns/1000000.0,graphics.clip_native_ns/1000000.0,graphics.other_native_ns/1000000.0,graphics.raster_ns/1000000.0);
     log_line(graphics_line);
 #if defined(J2ME_HOST_SWITCH) || defined(J2ME_HOST_VITA)
+#if defined(J2ME_HOST_VITA)
+    const auto& audio=vita_audio_stats;
+#else
     const auto audio=VMS_PLAT(g_audio_sink).takeStats();
+#endif
     char sound[768];
     std::snprintf(sound,sizeof(sound),"AUDIOSTAT available=%d paused=%d loaded=%llu started=%llu blocks=%llu frames=%llu mix_ms_sum=%.3f mix_max_ms=%.3f nonzero_blocks=%llu peak=%u pumps=%llu pump_gap_max_ms=%.3f released=%llu queued=%llu queued_min=%llu queue_empty_risk=%llu errors=%llu events_suppressed=%llu",
         VMS_PLAT(g_audio_sink).available()?1:0,VMS_PLAT(g_audio).paused()?1:0,(unsigned long long)VMS_PLAT(g_audio).loadedPlayers(),(unsigned long long)VMS_PLAT(g_audio).activePlayers(),
@@ -3924,10 +4831,18 @@ static void maybe_emit_runtime_stats(){
         prep_ready+=th.frame_prep.count>=4?1:0;
     }
     log_line("PREPSTAT ready_owners="+std::to_string(prep_ready)+" lead_max_ms="+std::to_string(prep_lead_us/1000.0)+" scope=owned_sleep_wake_to_draw_before_cap");
-    log_line("LOGCOST schema=1 main_log_us="+std::to_string(j2melog::main_us_snapshot())+" drops="+std::to_string(j2melog::g_drops)+" shed="+std::to_string(j2melog::g_shed)+" bytes="+std::to_string(j2melog::g_bytes)+" sync="+std::string(j2melog::g_sync?"1":"0"));
+    emit_loading_runtime_stats();
     VMS_EXEC(g_poll_calls)=VMS_EXEC(g_poll_gate_reads)=VMS_EXEC(g_poll_waits)=VMS_EXEC(g_poll_wait_us)=0;
+    VMS_EXEC(g_sleep_wait_us)=VMS_EXEC(g_sleep_calls)=0; VMS_EXEC(g_invoke_us)=VMS_EXEC(g_invoke_calls)=VMS_EXEC(g_invoke_pre_us)=0; VMS_EXEC(g_bridge_us)=VMS_EXEC(g_bridge_calls)=0; VMS_EXEC(g_bridge_inpaint_us)=VMS_EXEC(g_bridge_outpaint_us)=0; VMS_EXEC(g_op_hist)=op_hist_table{};VMS_EXEC(g_service_us)=VMS_EXEC(g_service_calls)=VMS_EXEC(g_paint_sum_us)=0; VMS_EXEC(g_bridge_top)=bridge_top_table{};
     VMS_EXEC(g_speed_budget_window_frames)=VMS_EXEC(g_speed_group_timeouts)=0;
     VMS_EXEC(g_speed_slept_us)=0; VMS_EXEC(g_speed_cut_us)=0; VMS_EXEC(g_speed_add_us)=0; VMS_EXEC(g_pace_aligns)=0;
+#if defined(J2ME_HOST_VITA)
+    g_vita_diagnostic_budget.finish(paint_clock_us());
+    drain_runtime_stat_windows(false);
+    emit_vita_realtime_observation(vita_audio,report_began,true,
+        g_vita_diagnostic_budget.admitted,g_vita_diagnostic_budget.deferred);
+    audio_refill_boundary();
+#endif
 }
 
 #if defined(J2ME_HOST_VITA)

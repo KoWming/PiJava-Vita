@@ -1,0 +1,165 @@
+// HOST-ONLY fixture. Numerical oracle bodies are inserted verbatim by the driver.
+// GPL-3.0-or-later; extracted production code retains its original license.
+import java.io.*;
+import java.util.*;
+
+strictfp class Graphics3D {
+    static DataOutputStream inputs, reference, initials;
+    static int paintPixel=0x91725364;
+    static byte ACTIVE_TEXTURE_UNITS;
+    static float dwdx,dwdy;
+    static final int DITHER=4, NUM_TEXTURE_UNITS=4;
+    int hints,canvasWidth=24,originX=1,originY=1,viewx=0,viewy=0,viewClipL=3,viewClipR=21,viewClipT=2,viewClipB=6,currAlphaFactor=256;
+    int[] rasterData=new int[24*12+1]; short[] depthBuffer=new short[rasterData.length];
+    float xTop,yTop,zTop,xMidL,yMid,zMidL,xMidR,zMidR,xBot,yBot,zBot,pwTop,pwMidL,pwMidR,pwBot;
+    float aStepX=.25f,rStepX=2.125f,gStepX=-.75f,bStepX=1.375f,aStepY=-.5f,rStepY=.625f,gStepY=1.25f,bStepY=-.25f;
+    int deltaA,deltaR,deltaG,deltaB,stepA,stepR,stepG,stepB;
+    final float[] sL=new float[4],tL=new float[4],dsL_dy=new float[4],dtL_dy=new float[4],sTop=new float[4],tTop=new float[4],sMidL=new float[4],tMidL=new float[4],sMidR=new float[4],tMidR=new float[4],sBot=new float[4],tBot=new float[4];
+    static final float[] curS=new float[4],curT=new float[4],stepS=new float[4],stepT=new float[4],sStepX=new float[4],tStepX=new float[4],sStepY=new float[4],tStepY=new float[4];
+    static final boolean[] texRepeatS=new boolean[4],texRepeatT=new boolean[4];
+    static final Texture2D[] textures=new Texture2D[4];
+    static final Graphics3DPipelines.TextureBlender[] texBlenders=new Graphics3DPipelines.TextureBlender[4];
+    static final Graphics3DPipelines.TextureWrapper[] texWrappers=new Graphics3DPipelines.TextureWrapper[4];
+    static final Graphics3DPipelines.MipmapMode[] mipModes=new Graphics3DPipelines.MipmapMode[4];
+    static final TextureFilter[] texFilter=new TextureFilter[4];
+    static final float[] INV_SPAN_TABLE=new float[33];
+    static { for(int i=1;i<33;i++)INV_SPAN_TABLE[i]=M3GMath.fastReciprocal((float)i); }
+    Graphics3DPipelines.CompositingBlender compBlender;
+    TexturingMode texMode;
+    Triangle triangle=new Triangle();
+    /* EXTRACTED_METHODS */
+    /* EXTRACTED_TEXTURES */
+
+    static int identity(Object value,Object[] known) {
+        if(value==null)return 0;
+        for(int i=0;i<known.length;i++)if(value==known[i])return i+1;
+        throw new AssertionError("unmapped singleton");
+    }
+    static int compId(Graphics3DPipelines.CompositingBlender c) {
+        return identity(c,new Object[]{Graphics3DPipelines.CompositingBlenders.ALPHA,Graphics3DPipelines.CompositingBlenders.ALPHA_ADD,Graphics3DPipelines.CompositingBlenders.MODULATE,Graphics3DPipelines.CompositingBlenders.MODULATE_X2,Graphics3DPipelines.CompositingBlenders.PASSTHROUGH});
+    }
+    void captureHalf(Triangle tri,int ys,int ye,int color,int flags,int threshold,int depth,int perspective,int colors,int texture,int fogRB,int fogG,int fogMode,
+        float zs,float pws,float offset,float dxl,float dxr,float dzl,float dpwl,float xl,float xr,float zl,float pwl,float far,float div,float density) {
+        try {
+            int[] ints={ys,ye,color,flags,threshold,depth,perspective,colors,texture,fogRB,fogG,fogMode};
+            for(int i:ints)inputs.writeInt(i);
+            float[] fs={zs,pws,offset,dxl,dxr,dzl,dpwl,xl,xr,zl,pwl,far,div,density};
+            for(float f:fs)inputs.writeFloat(f);
+            for(int i:new int[]{canvasWidth,originX,originY,viewx,viewy,viewClipL,viewClipR,currAlphaFactor,compId(compBlender),ACTIVE_TEXTURE_UNITS,paintPixel})inputs.writeInt(i);
+            for(float f:new float[]{aStepX,rStepX,gStepX,bStepX,aStepY,rStepY,gStepY,bStepY,tri.xA(),tri.yA(),dwdx,dwdy})inputs.writeFloat(f);
+            inputs.writeInt(tri.colorA());
+            for(float[] a:new float[][]{curS,curT,stepS,stepT,sStepX,tStepX,sStepY,tStepY,sL,tL,dsL_dy,dtL_dy,INV_SPAN_TABLE}) {
+                inputs.writeInt(a.length); for(float f:a)inputs.writeFloat(f);
+            }
+            for(int u=0;u<ACTIVE_TEXTURE_UNITS;u++) {
+                inputs.writeInt(identity(texWrappers[u],new Object[]{Graphics3DPipelines.TextureWrappers.POT_REPEAT,Graphics3DPipelines.TextureWrappers.CLAMP,Graphics3DPipelines.TextureWrappers.NPOT_REPEAT}));
+                inputs.writeInt(identity(texFilter[u],new Object[]{TextureFilters.NEAREST,TextureFilters.BILINEAR}));
+                inputs.writeInt(identity(mipModes[u],new Object[]{Graphics3DPipelines.MipmapModes.NEAREST,Graphics3DPipelines.MipmapModes.LINEAR}));
+                inputs.writeInt(identity(texBlenders[u],new Object[]{Graphics3DPipelines.TextureBlenders.PASSTHROUGH,Graphics3DPipelines.TextureBlenders.REPLACE_ALPHA,Graphics3DPipelines.TextureBlenders.ADD_RGB,Graphics3DPipelines.TextureBlenders.ADD_RGBA,Graphics3DPipelines.TextureBlenders.ALPHA_MUL,Graphics3DPipelines.TextureBlenders.BLEND_RGBA,Graphics3DPipelines.TextureBlenders.BLEND_RGB,Graphics3DPipelines.TextureBlenders.DECAL_RGBA,Graphics3DPipelines.TextureBlenders.MODULATE_RGBA,Graphics3DPipelines.TextureBlenders.MODULATE_RGB}));
+                inputs.writeInt(texRepeatS[u]?1:0);inputs.writeInt(texRepeatT[u]?1:0);inputs.writeInt(textures[u].blendColor);
+                inputs.writeInt(textures[u].mipmaps.length);
+                for(Image2D im:textures[u].mipmaps) {
+                    for(int i:new int[]{im.width,im.height,im.widthShift,im.isPOT?1:0})inputs.writeInt(i);
+                    for(int pixel:im.image)inputs.writeInt(pixel);
+                }
+            }
+        }catch(IOException ex){throw new RuntimeException(ex);}
+    }
+    void snapshot(DataOutputStream out)throws IOException {
+        out.writeInt(rasterData.length);for(int p:rasterData)out.writeInt(p);for(short z:depthBuffer)out.writeShort(z);
+        out.writeInt(paintPixel);
+        for(int v:new int[]{deltaA,deltaR,deltaG,deltaB})out.writeInt(v);
+        for(float[] a:new float[][]{curS,curT,sL,tL})for(float f:a)out.writeFloat(f);
+    }
+    static Image2D makeImage(int w,int h,int unit,int level) {
+        Image2D im=new Image2D();im.fixtureLevel=level;im.width=w;im.height=h;im.widthShift=31-Integer.numberOfLeadingZeros(w);im.isPOT=(w&(w-1))==0&&(h&(h-1))==0;im.image=new int[w*h];
+        int[] alpha={0,64,128,255};
+        for(int y=0;y<h;y++)for(int x=0;x<w;x++) {
+            int a=alpha[(x+2*y+unit+level)&3],r=(x*41+level*67+unit*23)&255,g=(y*53+level*29+unit*37)&255,b=(x*17+y*31+level*91+unit*11)&255;
+            im.image[y*w+x]=(a<<24)|(r<<16)|(g<<8)|b;
+        }
+        return im;
+    }
+    void configure(int level,int filter,boolean perspective,int units,boolean npot,int wrap,int blend,int comp,int variant) {
+        ACTIVE_TEXTURE_UNITS=(byte)units;paintPixel=0x91725364;Arrays.fill(Image2D.sampledLevels,0);
+        hints=(variant==5?DITHER:0);currAlphaFactor=(variant==3?137:256);
+        compBlender=getCompositingBlender(comp);
+        dwdx=perspective?.035f:0;dwdy=perspective?-.0175f:0;
+        for(int u=0;u<units;u++) {
+            Texture2D t=new Texture2D();t.blendColor=0x6B96C437;
+            if(npot)t.mipmaps=new Image2D[]{makeImage(7,5,u,0),makeImage(3,2,u,1),makeImage(1,1,u,2)};
+            else t.mipmaps=new Image2D[]{makeImage(8,8,u,0),makeImage(4,4,u,1),makeImage(2,2,u,2),makeImage(1,1,u,3)};
+            t.texImage=t.mipmaps[0];textures[u]=t;
+            texRepeatS[u]=wrap!=0;texRepeatT[u]=wrap==1;
+            texWrappers[u]=getCoordWrapper(t.texImage.width,t.texImage.height,texRepeatS[u],texRepeatT[u],npot);
+            texFilter[u]=getTextureFilter(filter==209);mipModes[u]=getMipmapMode(level);
+            texBlenders[u]=getTextureBlender(((blend&7)<<3)|(Image2D.RGBA&7));
+            // LOD derivatives intentionally span just below/at/above 2 and 4.
+            float[] rho={.99999994f,1f,1.9999999f,2f,2.0000002f,3.9999998f,4f,4.0000005f};
+            sStepX[u]=rho[(variant+u)&7];tStepX[u]=.03125f;sStepY[u]=-.0625f;tStepY[u]=rho[(variant+u+2)&7];
+            curS[u]=.37f;curT[u]=-.25f;stepS[u]=stepT[u]=0;
+            sTop[u]=-7.25f+u*.3125f;tTop[u]=-5f+u*.625f;
+            sMidL[u]=-2.75f+u*.3125f;tMidL[u]=2.375f+u*.625f;
+            sMidR[u]=31.75f+u*.3125f;tMidR[u]=13.875f+u*.625f;
+            if(variant==8)sMidR[u]=40000000f; // actual sampler coordinate rejection, not a stub
+            sBot[u]=11.25f+u*.3125f;tBot[u]=17.5f+u*.625f;
+        }
+        texMode=getTexturingMode();
+        xTop=2.25f;yTop=1f;zTop=90;xMidL=2.8f;yMid=6f;zMidL=110;xMidR=22.2f;zMidR=210;xBot=12.25f;yBot=10f;zBot=80;
+        if(variant==4)xTop=-4.25f;
+        pwTop=perspective?.37f:1;pwMidL=perspective?.91f:1;pwMidR=perspective?1.57f:1;pwBot=perspective?1.9f:1;
+        if(variant==7&&perspective){pwTop=.0003f;pwMidL=.001f;pwMidR=.003f;pwBot=.005f;}
+        stepA=(int)(aStepX*65536);stepR=(int)(rStepX*65536);stepG=(int)(gStepX*65536);stepB=(int)(bStepX*65536);
+        triangle.v=new float[]{2.25f,1f};triangle.colors=new int[]{0xD08CC461};
+        for(int i=0;i<rasterData.length;i++){rasterData[i]=0x6D000000|((i*193+0x468AC1)&0xFFFFFF);depthBuffer[i]=(short)(i%5==0?45:32767);}
+    }
+    void runCase(String name,int level,int filter,boolean persp,int units,boolean npot,int wrap,int blend,int comp,int variant)throws IOException {
+        configure(level,filter,persp,units,npot,wrap,blend,comp,variant);
+        inputs.writeUTF(name);snapshot(inputs);snapshot(initials);
+        boolean colors=variant%2==0,writeDepth=variant!=2&&variant!=10,writeColor=variant!=6;
+        Fog fog=variant==5?new Fog(Fog.LINEAR):(variant==6||variant==9)?new Fog(80):null;
+        for(int pass=0;pass<2;pass++) {
+            if(pass==1){zTop-=55;zMidL-=55;zMidR-=55;zBot-=55;currAlphaFactor=256;xTop+=.25f;}
+            renderTriangleHalf(pass==0?0xB19B73DA:0xFF325AE1,0,2,6,triangle,colors,units>0,fog,.125f,pass==0?96:0,variant!=10,writeDepth,writeColor,variant==1?32768f:0,persp,M3GMath.fastReciprocal(xMidR-xMidL));
+            snapshot(reference);
+            System.out.println("JAVA_LEVELS "+name+" pass="+pass+" selected="+Arrays.toString(Image2D.sampledLevels));
+        }
+    }
+    public static void main(String[] argv)throws Exception {
+        inputs=new DataOutputStream(new BufferedOutputStream(new FileOutputStream(argv[0])));
+        reference=new DataOutputStream(new BufferedOutputStream(new FileOutputStream(argv[1])));
+        initials=new DataOutputStream(new BufferedOutputStream(new FileOutputStream(argv[2])));
+        List<String> names=new ArrayList<String>();
+        // Fixed small matrix plus explicit multiunit/NPOT/overlap edge probes.
+        for(int l:new int[]{208,210,209})for(int f:new int[]{210,209})for(int p=0;p<2;p++)for(int v=0;v<4;v++)names.add(l+":"+f+":"+p+":1:0:1:228:64:"+v);
+        names.add("210:209:1:2:0:1:227:65:4");names.add("209:209:1:4:0:1:225:67:5");
+        names.add("210:210:1:4:0:0:226:66:6");names.add("208:209:0:2:1:1:224:64:4");
+        names.add("210:209:1:1:1:1:228:64:7");names.add("209:210:1:2:1:2:227:68:0");
+        names.add("210:209:1:1:0:1:228:64:5");names.add("209:210:1:1:0:1:228:65:6");
+        names.add("208:210:0:0:0:0:228:68:1");names.add("208:209:0:1:0:1:228:64:8");
+        names.add("210:209:1:1:0:1:228:64:9");names.add("210:210:0:2:0:1:227:64:10");
+        inputs.writeInt(0x4D334743);inputs.writeInt(names.size());
+        int id=0;for(String n:names){String[] a=n.split(":");int[] v=new int[a.length];for(int i=0;i<v.length;i++)v[i]=Integer.parseInt(a[i]);new Graphics3D().runCase(String.format("case-%02d-%s",id++,n),v[0],v[1],v[2]!=0,v[3],v[4]!=0,v[5],v[6],v[7],v[8]);}
+        inputs.close();reference.close();initials.close();System.out.println("JAVA_REFERENCE_CASES="+names.size());
+    }
+}
+class Image2D {
+    static final int ALPHA=96,LUMINANCE=97,LUMINANCE_ALPHA=98,RGB=99,RGBA=100;
+    int width,height,widthShift,fixtureLevel;boolean isPOT;int[] image;
+    // Getter-side HOST fixture trace only: records actual images sampled by the
+    // unchanged Java filter/LOD path, without modifying coordinates or pixels.
+    static final int[] sampledLevels=new int[4];
+    int getWidth(){sampledLevels[fixtureLevel]++;return width;}int getHeight(){return height;}
+}
+class Texture2D {
+    static final int FILTER_BASE_LEVEL=208,FILTER_LINEAR=209,FILTER_NEAREST=210,FUNC_ADD=224,FUNC_BLEND=225,FUNC_DECAL=226,FUNC_MODULATE=227,FUNC_REPLACE=228;
+    int blendColor;Image2D texImage;Image2D[] mipmaps;
+    /* EXTRACTED_TEXTURE_ACCESSORS */
+}
+class CompositingMode {static final int ALPHA=64,ALPHA_ADD=65,MODULATE=66,MODULATE_X2=67,REPLACE=68;}
+class Fog {
+    static final int LINEAR=81;int mode;Fog(int m){mode=m;}
+    float getFarDistance(){return 20f;}float getNearDistance(){return 1f;}float getDensity(){return .27f;}int getMode(){return mode;}int getColor(){return 0x639BC4;}
+}
+class Triangle {float[] v;int[] colors;float xA(){return v[0];}float yA(){return v[1];}int colorA(){return colors[0];}}
+strictfp class M3GMath { /* EXTRACTED_MATH */ }

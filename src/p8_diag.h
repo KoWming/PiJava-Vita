@@ -29,7 +29,7 @@ inline Frame g_f;
 inline void frame_reset() { g_f = Frame{}; }
 }
 // Flush the open scope so the slot totals are current (main thread only).
-static inline void p8_flush_scope() { if (p7::t_cur >= 0) { const uint64_t now = p7::ticks(); p7::g_slots[p7::t_slot].add(p7::t_cur, now - p7::t_mark); p7::t_mark = now; } }
+static inline void p8_flush_scope() { int& cur = p7::slot_cur(0); if (cur >= 0) { const uint64_t now = p7::ticks(); uint64_t& mk = p7::slot_mark(0); p7::g_slots[0].add(cur, now - mk); mk = now; } }
 static inline void p8_paint_begin() { if (!p8::g_frame_on) return; p8_flush_scope(); p8::g_f.paint_gc_start = p8::main_cats().gc; p86::g_frame_ns = 0; }
 // Called once per completed game frame (draw_end) with the Java paint wall time of that frame.
 static void p8_frame_end(int64_t now_us, int64_t paint_us) {

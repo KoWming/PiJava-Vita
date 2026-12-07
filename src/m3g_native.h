@@ -4,12 +4,39 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include "m3g_field_cache.h"
 // All storage remains in Java objects, so snapshots and GC own the state.
  VMS_RS_ACCESSOR(g_m3g_native_triangles, uint64_t) VMS_RS_ACCESSOR(g_m3g_native_pixels, uint64_t)
  VMS_RS_ACCESSOR(g_m3g_fallback_aa, uint64_t) VMS_RS_ACCESSOR(g_m3g_fallback_dither, uint64_t) VMS_RS_ACCESSOR(g_m3g_fallback_fog, uint64_t) VMS_RS_ACCESSOR(g_m3g_fallback_mip, uint64_t)
 static Value* m3g_field(int ref, const char* name, const char* desc) {
     if (ref <= 0 || ref >= int(VMS_HEAP(g_heap).size()) || VMS_HEAP(g_heap)[ref].cls < 0) return nullptr;
-    Field* f = find_field(VMS_HEAP(g_heap)[ref].cls, name, desc);
+    const int cid = VMS_HEAP(g_heap)[ref].cls;
+    Class& owner = VMS_CL(g_classes)[cid];
+    Field* f = nullptr;
+    if (m3g_field_cache::reference) {
+        ++m3g_field_cache::bypass;
+        f = find_field(cid, name, desc);
+    } else {
+        auto& entry = m3g_field_cache::table[m3g_field_cache::bucket(&owner, name, desc)];
+        if (entry.owner == &owner && entry.name == name && entry.desc == desc && entry.field &&
+            entry.field_owner >= 0 && size_t(entry.field_owner) < VMS_CL(g_classes).size()) {
+            const Class& decl_cls = VMS_CL(g_classes)[entry.field_owner];
+            Field* cached = static_cast<Field*>(entry.field);
+            const bool inside = !decl_cls.fields.empty() && cached >= decl_cls.fields.data() &&
+                                cached < decl_cls.fields.data() + decl_cls.fields.size();
+            if (inside && cached->owner == entry.field_owner && cached->name == name && cached->desc == desc)
+                f = cached, ++m3g_field_cache::hits;
+            else { entry = m3g_field_cache::Entry{}; ++m3g_field_cache::rejects; }
+        }
+        if (!f) {
+            ++m3g_field_cache::misses;
+            f = find_field(cid, name, desc);
+            if (f) {
+                entry = m3g_field_cache::Entry{&owner, name, desc, f, f->owner};
+                ++m3g_field_cache::stores;
+            }
+        }
+    }
     if (!f || f->slot < 0) return nullptr;
     auto& v = f->is_static ? VMS_CL(g_classes)[f->owner].statics : VMS_HEAP(g_heap)[ref].fields;
     return size_t(f->slot) < v.size() ? &v[f->slot] : nullptr;
@@ -34,12 +61,18 @@ struct M3GNativeTexture {
     bool linear=false,repeatS=false,repeatT=false; float uv[6]={};
 };
 static int m3g_wrap(float n,int size,bool repeat) {
+    if(!std::isfinite(n)||size<=0)return 0;
     if(!repeat)return n<0?0:(n>=size?size-1:int(n));
-    float v=std::fmod(n,float(size));if(v<0)v+=size;return int(v);
+    float v=std::fmod(n,float(size));if(v<0)v+=size;
+    int iv=int(v);
+    if(iv<0)return 0;
+    if(iv>=size)return size-1;
+    return iv;
 }
 static uint32_t m3g_sample(const M3GNativeTexture& t,float s,float v) {
     // Java Triangle coordinates are already in texel units.
-    const int32_t* raw_p = t.pixels ? t.pixels->int_data() : nullptr;
+    const ArrayStorage* image = t.pixels;
+    const int32_t* raw_p = image ? image->int_data() : nullptr;
     auto pix = [&](int x, int y) -> uint32_t {
         return raw_p ? uint32_t(raw_p[size_t(y)*t.width+x]) : uint32_t(t.pixels->get(size_t(y)*t.width+x).i);
     };
@@ -155,6 +188,7 @@ static bool m3g_draw_triangle(int g,int tri,int appearance,int defColor,bool has
         float dzdx=((z[1]-z[0])*(y[2]-y[0])-(z[2]-z[0])*(y[1]-y[0]))/((x[1]-x[0])*(y[2]-y[0])-(y[1]-y[0])*(x[2]-x[0]));
         float dzdy=((x[1]-x[0])*(z[2]-z[0])-(x[2]-x[0])*(z[1]-z[0]))/((x[1]-x[0])*(y[2]-y[0])-(y[1]-y[0])*(x[2]-x[0]));
         offset=factor*std::hypot(dzdx,dzdy)+units*1e-7f;
+        if(!std::isfinite(offset))offset=0.0f;
     }
     int vc[3][4];for(int i=0;i<3;++i)m3g_unpack(co[i],vc[i]);
     bool topLeft[3];float dx[3],dy[3];
@@ -168,8 +202,8 @@ static bool m3g_draw_triangle(int g,int tri,int appearance,int defColor,bool has
             if((e[0]<0.0f||(e[0]==0.0f&&!topLeft[0]))||(e[1]<0.0f||(e[1]==0.0f&&!topLeft[1]))||(e[2]<0.0f||(e[2]==0.0f&&!topLeft[2])))continue;
             float weight[3];for(int k=0;k<3;++k)weight[order[k]]=e[k]*inv_area;
             size_t index=size_t(originY+py)*w+size_t(originX+px);
-            float zz=weight[0]*z[0]+weight[1]*z[1]+weight[2]*z[2]+offset;
-            int depth=int(std::max(-32768.0f,std::min(32767.0f,zz)));
+            float zz=(depthEnabled && offset==0.0f && z[0]==z[1] && z[1]==z[2]) ? z[0] : weight[0]*z[0]+weight[1]*z[1]+weight[2]*z[2]+offset;
+            int depth=std::isfinite(zz)?int(std::max(-32768.0f,std::min(32767.0f,zz))):32767;
             if(depthEnabled&&test) {
                 int cur_z = raw_depths ? int(raw_depths[index]) : depths->get(index).i;
                 if(cur_z < depth) continue;

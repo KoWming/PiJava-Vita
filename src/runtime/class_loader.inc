@@ -11,6 +11,14 @@ static void layout_class(int id) {
     c.instance_fields = slot;
     c.statics.assign(sslot, Value{});
     for (const auto& f : c.fields) if (f.is_static && (f.desc == "J" || f.desc == "D")) c.statics[f.slot] = Value::of_l(0);
+    c.wide_instance_slots.clear();
+    if (c.super_id >= 0) c.wide_instance_slots = VMS_CL(g_classes)[c.super_id].wide_instance_slots;
+    for (const auto& f : c.fields) {
+        if (!f.is_static && (f.desc == "J" || f.desc == "D")) c.wide_instance_slots.push_back(f.slot);
+    }
+    c.is_java_thread = (c.name == "java/lang/Thread") ||
+                       (c.super_id >= 0 && VMS_CL(g_classes)[c.super_id].is_java_thread);
+    c.layout_cached = true;
 }
 static int load_class_bytes(const std::string& name, const std::vector<uint8_t>& data);
 static int load_class_file(const std::string& name, bool fatal) {
@@ -19,9 +27,12 @@ static int load_class_file(const std::string& name, bool fatal) {
     // javax copy must never shadow the native-accelerated implementation. The
     // one failed classpath probe per game class is index-cached and cheap.
     for (const auto& dir : VMS_CL(g_classpath)) {
-        std::ifstream in(dir + "/" + name + ".class", std::ios::binary);
-        if (!in) continue;
-        std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)), {});
+        std::vector<uint8_t> data;
+        {
+            std::ifstream in(dir + "/" + name + ".class", std::ios::binary);
+            if (!in) continue;
+            data.assign((std::istreambuf_iterator<char>(in)), {});
+        }
         return load_class_bytes(name, data);
     }
     auto it = VMS_CL(g_jar_files).find(name + ".class");
@@ -42,11 +53,12 @@ static int load_class_bytes(const std::string& name, const std::vector<uint8_t>&
     if (VMS_CL(g_class_index).count(name)) return VMS_CL(g_class_index)[name];
     if (data.size() < 10 || ru32(data.data()) != 0xCAFEBABE) die("bad class " + name);
     size_t p = 8;
-    auto need = [&](size_t n) { if (p + n > data.size()) die("truncated " + name); };
+    auto need = [&](size_t n) { if (n > data.size() - p) die("truncated " + name); };
     auto u1 = [&]() { need(1); return data[p++]; };
     auto u2 = [&]() { need(2); uint16_t v = ru16(&data[p]); p += 2; return v; };
     auto u4 = [&]() { need(4); uint32_t v = ru32(&data[p]); p += 4; return v; };
     int cp_count = u2();
+    if (cp_count < 1) die("bad cp " + name);
     std::vector<CpEntry> cp(cp_count);
     for (int i = 1; i < cp_count; ++i) {
         CpEntry e; e.tag = u1();
@@ -71,50 +83,75 @@ static int load_class_bytes(const std::string& name, const std::vector<uint8_t>&
         default: die("cp tag " + std::to_string(e.tag) + " in " + name);
         }
         cp[i] = e;
-        if (e.tag == 5 || e.tag == 6) ++i;
+        if (e.tag == 5 || e.tag == 6) {
+            if (i + 1 >= cp_count) die("bad wide cp " + name);
+            ++i;
+        }
     }
+    auto cp_utf_in = [&](const std::vector<CpEntry>& table, int idx) -> const std::string& {
+        if (idx <= 0 || idx >= (int)table.size() || table[idx].tag != 1) die("bad cp utf " + name);
+        return table[idx].utf;
+    };
+    auto cp_cls_in = [&](const std::vector<CpEntry>& table, int idx) -> const std::string& {
+        if (idx <= 0 || idx >= (int)table.size() || table[idx].tag != 7) die("bad cp class " + name);
+        return cp_utf_in(table, table[idx].a);
+    };
     uint16_t class_flags = u2();
     int this_idx = u2(), super_idx = u2();
     int ifc = u2();
     std::vector<int> iface_cp(ifc);
     for (int i = 0; i < ifc; ++i) iface_cp[i] = u2();
-    std::string this_name = cp[cp[this_idx].a].utf;
+    std::string this_name = cp_cls_in(cp, this_idx);
     int id = (int)VMS_CL(g_classes).size();
     VMS_CL(g_classes).push_back(Class{});
     VMS_CL(g_class_index)[this_name] = id;
     VMS_CL(g_class_index)[name] = id;
     VMS_CL(g_classes)[id].name = this_name; VMS_CL(g_classes)[id].flags = class_flags;
     VMS_CL(g_classes)[id].cp = std::move(cp);
-    if (super_idx) VMS_CL(g_classes)[id].super_id = ensure_class(VMS_CL(g_classes)[id].cp[VMS_CL(g_classes)[id].cp[super_idx].a].utf);
-    for (int ix : iface_cp) VMS_CL(g_classes)[id].interfaces.push_back(ensure_class(VMS_CL(g_classes)[id].cp[VMS_CL(g_classes)[id].cp[ix].a].utf));
+    if (super_idx) {
+        const std::string super_name = cp_cls_in(VMS_CL(g_classes)[id].cp, super_idx);
+        VMS_CL(g_classes)[id].super_id = ensure_class(super_name);
+    }
+    for (int ix : iface_cp) {
+        const std::string iface_name = cp_cls_in(VMS_CL(g_classes)[id].cp, ix);
+        VMS_CL(g_classes)[id].interfaces.push_back(ensure_class(iface_name));
+    }
     int fc = u2();
     for (int i = 0; i < fc; ++i) {
-        Field f; f.flags = u2(); f.name = VMS_CL(g_classes)[id].cp[u2()].utf; f.desc = VMS_CL(g_classes)[id].cp[u2()].utf;
+        Field f; f.flags = u2();
+        f.name = cp_utf_in(VMS_CL(g_classes)[id].cp, u2());
+        f.desc = cp_utf_in(VMS_CL(g_classes)[id].cp, u2());
         int ac = u2();
         for (int a = 0; a < ac; ++a) {
             int ni = u2(); uint32_t len = u4();
-            if (VMS_CL(g_classes)[id].cp[ni].utf == "ConstantValue" && len >= 2) f.const_idx = ru16(&data[p]);
+            need(len);
+            if (cp_utf_in(VMS_CL(g_classes)[id].cp, ni) == "ConstantValue" && len >= 2) f.const_idx = ru16(&data[p]);
             p += len;
         }
         VMS_CL(g_classes)[id].fields.push_back(f);
     }
     int mc = u2();
     for (int i = 0; i < mc; ++i) {
-        Method m; m.flags = u2(); m.name = VMS_CL(g_classes)[id].cp[u2()].utf; m.desc = VMS_CL(g_classes)[id].cp[u2()].utf;
+        Method m; m.flags = u2();
+        m.name = cp_utf_in(VMS_CL(g_classes)[id].cp, u2());
+        m.desc = cp_utf_in(VMS_CL(g_classes)[id].cp, u2());
         m.native = (m.flags & 0x0100) != 0; m.class_id = id;
         int ac = u2();
         for (int a = 0; a < ac; ++a) {
             int ni = u2(); uint32_t len = u4();
-            if (VMS_CL(g_classes)[id].cp[ni].utf == "Code" && len >= 8) {
+            need(len);
+            if (cp_utf_in(VMS_CL(g_classes)[id].cp, ni) == "Code" && len >= 8) {
                 size_t q = p;
+                size_t attr_end = p + len;
                 m.max_stack = ru16(&data[q]);
                 m.max_locals = ru16(&data[q + 2]);
                 uint32_t clen = ru32(&data[q + 4]);
+                if (clen > attr_end - (q + 8)) die("bad code length " + name);
                 m.code.assign(data.begin() + q + 8, data.begin() + q + 8 + clen);
                 size_t hq = q + 8 + clen;
-                if (hq + 2 <= p + len) {
+                if (hq + 2 <= attr_end) {
                     int elen = ru16(&data[hq]); hq += 2;
-                    for (int e = 0; e < elen && hq + 8 <= p + len; ++e) {
+                    for (int e = 0; e < elen && hq + 8 <= attr_end; ++e) {
                         Handler h;
                         h.start = ru16(&data[hq]); h.end = ru16(&data[hq + 2]);
                         h.pc = ru16(&data[hq + 4]); h.catch_cp = ru16(&data[hq + 6]);
@@ -128,6 +165,11 @@ static int load_class_bytes(const std::string& name, const std::vector<uint8_t>&
     }
     layout_class(id);
     bind_library_layout(id, data);
+    bind_loading_layout(id, data);
+    m3g_batch4::bind_batch5_layout(id, data);
+#ifdef J2ME_P2_ALLOCATION_PROBE_OBSERVER
+    p2_probe_bind(id, data); // default-off observer pins the ACTUAL loaded bytes
+#endif
     // If loading java/lang/System, mark getProperty as native so midp_bridge can intercept it
     if (this_name == "java/lang/System" || name == "java/lang/System") {
         for (auto& m : VMS_CL(g_classes)[id].methods) {

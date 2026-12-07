@@ -4,22 +4,35 @@
 #pragma once
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
 #include <dirent.h>
 #include <sys/stat.h>
 namespace n1paths {
-struct GameEntry { std::string label, path; bool duplicate=false; };
-inline bool is_jar_file(const std::string& dir,const std::string& n,std::string& path){
+struct GameEntry {
+    std::string label, path;
+    bool duplicate = false;
+    bool has_stat = false;
+    int64_t size = 0;
+    int64_t mtime = 0;
+};
+inline bool is_jar_file(const std::string& dir,const std::string& n,std::string& path,int64_t* out_size=nullptr,int64_t* out_mtime=nullptr){
     if(n.size()<=4)return false; std::string ext=n.substr(n.size()-4);
     for(char& c:ext)c=char(std::tolower(static_cast<unsigned char>(c)));
     if(ext!=".jar")return false; path=dir+"/"+n; struct stat st{};
-    return stat(path.c_str(),&st)==0&&S_ISREG(st.st_mode);
+    if(stat(path.c_str(),&st)!=0||!S_ISREG(st.st_mode))return false;
+    if(out_size)*out_size=int64_t(st.st_size);
+    if(out_mtime)*out_mtime=int64_t(st.st_mtime);
+    return true;
 }
 inline void scan_dir(const std::string& dir,std::vector<GameEntry>& out){
     DIR* d=opendir(dir.c_str()); if(!d)return;
-    while(dirent* e=readdir(d)){std::string n=e->d_name,p; if(is_jar_file(dir,n,p))out.push_back({n,p,false});}
+    while(dirent* e=readdir(d)){
+        std::string n=e->d_name,p; int64_t sz=0,mt=0;
+        if(is_jar_file(dir,n,p,&sz,&mt))out.push_back({n,p,false,true,sz,mt});
+    }
     closedir(d);
 }
 // 0.2.107: only <root>/games/*.jar is scanned; JARs left in <root> are no longer listed.

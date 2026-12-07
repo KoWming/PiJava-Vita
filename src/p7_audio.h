@@ -51,7 +51,7 @@ inline bool fast_paused_ok() { return g_enabled && q_valid; }
 inline void fence_job();
 // Called by the VMS accessors for the engine / sink. Workers never fence (they own the engine while a job runs).
 inline void fence() {
-    if (p7::t_slot != 0) return;
+    if (!g_enabled || p7::current_slot() != 0) return;
     q_valid = false;
 #ifndef __SWITCH__
     if (!g_ticket && g_pending.empty()) return;

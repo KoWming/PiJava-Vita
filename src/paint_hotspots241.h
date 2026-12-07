@@ -13,6 +13,16 @@ struct Snapshot {Hit hits[Capacity];size_t used=0;uint64_t samples=0,dropped=0;i
  VMS_RS_NSREF(vms_ref_paints, paints, uint64_t) VMS_RS_NSREF(vms_ref_slow_paints, slow_paints, uint64_t) VMS_RS_NSREF(vms_ref_total_samples, total_samples, uint64_t) VMS_RS_NSREF(vms_ref_omitted_slow, omitted_slow, uint64_t)
  VMS_RS_NSREF(vms_ref_longest_us, longest_us, int64_t)
 static Snapshot worker; // derived diagnostics, cleared on suite/restore reset
+// Time-sliced logic sampler: OFF by default in production (opt-in via
+// ux0:data/PiJava/vita-logic-hot.enable) to avoid per-16-bytecode clock checks
+// (~3 ms/frame overhead measured on real hardware in APP 00.78).
+static bool logic_enabled = false;
+static uint64_t logic_next_ms = 0;
+static uint64_t logic_samples = 0;
+static bool due(uint64_t now_ms, uint64_t period_ms = 8) {
+    if (!logic_enabled || now_ms < logic_next_ms) return false;
+    logic_next_ms = now_ms + period_ms; return true;
+}
 static void reset(){worker={};current={};pending={};active=have_pending=false;paints=slow_paints=total_samples=omitted_slow=0;longest_us=0;}
 static void begin(){current={};active=true;}
 static void sample(const std::vector<Frame>& stack){

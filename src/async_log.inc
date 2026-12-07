@@ -1,11 +1,17 @@
 // P8.7 (0.2.77-p8.11-r2): async durable log. Main thread only enqueues; a low-priority writer
 // thread (not core 0, not gated by p7) writes to the card. No per-line flush; batch/~1s.
-// Key lines are never dropped; when the queue is full high-frequency lines are shed.
+// Queue pressure prefers key records, but unavoidable key loss is observable.
 #pragma once
 #include <atomic>
+#ifdef J2ME_HOST_VITA
+#include "host_paths.h"
+#include "vita/vita_log.h"
+#include <sys/stat.h>
+#else
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#endif
 namespace j2melog {
 static std::string g_path;
 static std::atomic<uint64_t> g_bytes{0},g_failures{0};
@@ -13,7 +19,7 @@ static uint64_t g_shed=0,g_shed_reported=0,g_fault_at=0;
 static constexpr uint64_t kSoftBudget=24ull<<20;
 static bool key(const std::string& m){
     static const char* const k[]={"BOOT","==== BOOT","LAUNCH","JAR ","SPEED ","P1END","P1STAT","P1FRAME","P1LASTEND","P7COUNT","P7GC_STATS","P7PRESENT",
-        "P7AUDIO_STATS","P7WORKER","P8CAUGHT","P8ENABLE","P8FRAME","P86GFX","P86WAKE","LIFECYCLE","SHEET","EX ","JAVA ","exit","LOG","RENDER","SAVE","LOAD","J2S","CITYEND","P1EVENT schema=1","LOGCOST","LOGRECOVER","LOGASYNC","LOGDROP"};
+        "P7AUDIO_STATS","P7WORKER","P8CAUGHT","P8ENABLE","P8FRAME","P86GFX","P86WAKE","VITAPERF","LIFECYCLE","SHEET","EX ","JAVA ","exit","LOG","RENDER","SAVE","LOAD","J2S","CITYEND","P1EVENT schema=1","LOGCOST","LOGRECOVER","LOGASYNC","LOGDROP"};
     for(const char* p:k)if(m.rfind(p,0)==0){
         if(p[0]=='P'&&p[1]=='1'&&p[2]=='E'&&p[3]=='V')return m.find(" launch begin ")!=std::string::npos||m.find(" worker finish ")!=std::string::npos||m.find(" first_live_to_zero")!=std::string::npos;
         return true;}
@@ -23,6 +29,98 @@ static bool key(const std::string& m){
 static std::atomic<uint64_t> g_main_us{0};
 static uint64_t main_us_snapshot(){return g_main_us.load(std::memory_order_relaxed);}
 
+#ifdef J2ME_HOST_VITA
+static constexpr size_t kQueueCap = j2me_vita_log::Writer::RecordCap;
+static std::atomic<uint64_t> g_drops{0};
+static uint64_t g_drops_reported=0;
+static bool g_started=false,g_sync=false,g_sync_checked=false;
+static j2me_vita_log::Writer g_vita_writer;
+static void register_atexit();
+static bool sync_requested(){
+    if(!g_sync_checked){
+        g_sync=j2me_paths::root_entry_stat("realtime-reference.enable")==0;
+        g_sync_checked=true;
+    }
+    return g_sync;
+}
+// VM-only startup/reference I/O. Native worker uses only its captured stream;
+// after start, only explicit reference mode is permitted to call this inline.
+static bool write_raw(const std::string& line,bool){
+    if(g_started&&!g_sync)return false; // Never bypass native stream ownership.
+    auto& out=VMS_PLAT(g_log);
+    if(!out.is_open()&&g_path.empty())return false;
+    if(out)out<<line<<"\n"; // Old Vita reference behavior: no per-line flush.
+    if(g_fault_at&&g_bytes>=g_fault_at){g_fault_at=0;out.setstate(std::ios::badbit);}
+    if(out){g_bytes+=line.size()+1;return true;}
+    const int e=errno;++g_failures;
+    // Only pre-start/reference mode reaches here: no worker can be using out.
+    out.clear();if(out.is_open())out.close();if(g_path.empty())return false;
+    out.open(g_path,std::ios::out|std::ios::app);if(!out)return false;
+    out<<"LOGRECOVER failures="<<g_failures<<" errno="<<e<<" bytes="<<g_bytes<<"\n"<<line<<"\n";out.flush();
+    if(!out)return false;
+    g_bytes+=line.size()+1;return true;
+}
+static bool flush_raw(){
+    auto& out=VMS_PLAT(g_log);if(!out.is_open())return g_path.empty();
+    out.flush();if(out)return true;++g_failures;return false;
+}
+static bool enabled(){return !g_path.empty()||(!g_started&&VMS_PLAT(g_log).is_open());}
+static void collect_vita(){
+    const auto s=g_vita_writer.snapshot();
+    g_drops.store(s.drops,std::memory_order_relaxed);
+    // g_bytes is updated directly by the worker through a captured atomic, not
+    // a VM/platform accessor; the soft-budget check need not collect a report.
+}
+static void start_writer(){
+    if(g_started)return;
+    g_sync=sync_requested();g_started=true;register_atexit();
+    if(!g_sync){
+        // Capture the stream on the VM before any native thread can run. Failed
+        // creation/start is degraded/drop-only, never realtime sync fallback.
+        (void)g_vita_writer.start(VMS_PLAT(g_log),&g_bytes);
+        collect_vita();
+    }
+}
+static void enqueue(std::string line,bool is_key){
+    if(g_sync){write_raw(line,is_key);return;}
+    // No pre-start default inline writes: only log_open's explicit header may
+    // touch the stream before native ownership has been established.
+    (void)g_vita_writer.enqueue(line.data(),line.size(),is_key);collect_vita();
+}
+static bool request_flush(){return g_sync?true:g_vita_writer.request_flush();}
+static bool drain(){
+    const bool ok=g_sync?flush_raw():g_vita_writer.drain();
+    if(!g_sync)collect_vita();
+    return ok;
+}
+static bool shutdown(){
+    if(!g_started){g_sync_checked=false;return true;}
+    const bool ok=g_sync?flush_raw():g_vita_writer.shutdown();
+    if(!g_sync)collect_vita();
+    if(!ok)return false; // Owner MUST NOT close/reopen g_log or mutate g_path.
+    g_started=false;g_sync_checked=false;return true;
+}
+// VM-thread-only, cumulative snapshot. No filesystem calls and no waiting;
+// a contended queue reports the most recent published worker counters.
+static std::string vita_metrics_line(){
+    collect_vita();const auto s=g_vita_writer.snapshot();
+    return std::string("LOGNATIVE schema=1 native=")+(s.native_enabled&&!g_sync?"1":"0")+
+        " status="+(g_sync?"sync_reference":s.status)+
+        " enqueued="+std::to_string(s.enqueued)+" written="+std::to_string(s.written)+
+        " drops="+std::to_string(s.drops)+" keydrops="+std::to_string(s.keydrops)+
+        " oversized="+std::to_string(s.oversized)+" contention="+std::to_string(s.contention)+
+        " bytes="+std::to_string(s.bytes)+" max_bytes="+std::to_string(s.max_bytes)+
+        " records="+std::to_string(s.records)+" max_records="+std::to_string(s.max_records)+
+        " byte_cap="+std::to_string(j2me_vita_log::Writer::ByteCap)+" record_cap="+std::to_string(kQueueCap)+
+        " line_cap="+std::to_string(j2me_vita_log::Writer::LineBytes)+
+        " write_us="+std::to_string(s.write_us)+" write_max_us="+std::to_string(s.write_max_us)+
+        " flush_us="+std::to_string(s.flush_us)+" flush_max_us="+std::to_string(s.flush_max_us)+
+        " writes="+std::to_string(s.writes)+" flushes="+std::to_string(s.flushes)+
+        " errors="+std::to_string(s.errors)+" write_errors="+std::to_string(s.write_errors)+
+        " flush_errors="+std::to_string(s.flush_errors)+" last_error="+std::to_string(s.last_error)+
+        " flush_request="+std::to_string(s.flush_request)+" flush_ack="+std::to_string(s.flush_ack);
+}
+#else
 struct Item{std::string line; bool key;uint64_t seq;};
 static constexpr size_t kQueueCap=1024;
 static std::mutex g_mu;
@@ -44,12 +142,7 @@ static std::thread g_thr;
 static bool write_raw(const std::string& line,bool flush){
     auto& o=VMS_PLAT(g_log);
     if(!o.is_open()&&g_path.empty())return false;
-#ifdef J2ME_HOST_VITA
-    // On Vita, avoid per-line synchronous disk flush
-    if(o){ o<<line<<"\n"; }
-#else
     if(o){ o<<line<<"\n"; if(flush)o.flush(); }
-#endif
     if(g_fault_at&&g_bytes>=g_fault_at){g_fault_at=0;o.setstate(std::ios::badbit);}
     if(o){ g_bytes+=line.size()+1; return true; }
     const int e=errno; ++g_failures;
@@ -65,10 +158,7 @@ static bool write_raw(const std::string& line,bool flush){
 static void flush_raw(){if(VMS_PLAT(g_log).is_open())VMS_PLAT(g_log).flush();}
 static bool enabled(){return !g_path.empty()||((!g_started||g_sync)&&VMS_PLAT(g_log).is_open());}
 static bool sync_requested(){
-#ifdef J2ME_HOST_VITA
-    // Async/non-blocking flush during regular frame loops to avoid stalling main thread
-    return false;
-#elif defined(J2ME_HOST_SWITCH)
+#if defined(J2ME_HOST_SWITCH)
     return false;
 #else
     const char* s=std::getenv("J2ME_LOG_SYNC");return s&&std::strcmp(s,"1")==0;
@@ -119,9 +209,7 @@ static void start_writer(){
     if(g_started)return;
     g_started=true;register_atexit();g_sync=sync_requested();
     {std::lock_guard<std::mutex> lk(g_mu);g_stop=false;g_enqueued=g_written=g_flush_request=g_flush_target=g_flush_ack=0;}
-#if defined(J2ME_HOST_VITA)
-    g_sync = true; // no writer thread on Vita, write_raw runs inline without flush
-#elif defined(J2ME_HOST_SWITCH)
+#if defined(J2ME_HOST_SWITCH)
     g_sync=false; // Switch always async; sync path is a desktop A/B hook only
     // Core 2, priority below the game/p7 workers (0x2C). Not core 0.
     Result rc=threadCreate(&g_thr,&writer_entry,nullptr,nullptr,0x8000,0x30,2);
@@ -152,6 +240,11 @@ static void enqueue(std::string line,bool is_key){
     lk.unlock(); g_cv.notify_one();
 }
 
+static bool request_flush(){
+    if(g_sync||!g_started)return true;
+    std::lock_guard<std::mutex> lk(g_mu);
+    ++g_flush_request;g_flush_target=g_enqueued;g_cv.notify_one();return true;
+}
 static bool drain(){
     if(g_sync||!g_started){flush_raw();return true;}
     std::unique_lock<std::mutex> lk(g_mu);
@@ -159,9 +252,9 @@ static bool drain(){
     return g_drained.wait_for(lk,std::chrono::seconds(2),[&]{return g_flush_ack>=request;});
 }
 
-static void shutdown(){
-    if(!g_started)return;
-    if(g_sync){flush_raw();g_started=false;g_stop=false;return;}
+static bool shutdown(){
+    if(!g_started)return true;
+    if(g_sync){flush_raw();g_started=false;g_stop=false;return true;}
     {
         std::unique_lock<std::mutex> lk(g_mu);
         g_stop=true; g_cv.notify_one();
@@ -174,7 +267,9 @@ static void shutdown(){
     g_started=false; g_stop=false;
     // The writer flushed its final batch before exiting; only now may the
     // lifecycle owner close or reopen the stream.
+    return true;
 }
-static void atexit_shutdown(){ shutdown(); }
+#endif // J2ME_HOST_VITA
+static void atexit_shutdown(){ (void)shutdown(); }
 static void register_atexit(){ static bool reg=false; if(!reg){reg=true; std::atexit(&atexit_shutdown);} }
 } // namespace j2melog

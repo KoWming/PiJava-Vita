@@ -2,7 +2,10 @@
 // Included at the end of j2mevm.cpp (after every module type is complete), before vm_state.h.
 // P2.1 final: single storage path.
 #pragma once
+#include "bridge_top_table.h"
+#include "op_hist_table.h"
 #include "render_surface.h"
+
 namespace j2me_vmstate {
 // c1-a — Diagnostics module (inventory module "Other"); initial values copied 1:1 from the old declarations.
 struct DiagnosticsStorage {
@@ -48,6 +51,7 @@ struct HeapStorage {
     uint64_t g_array_payload_peak = 0;                       // was src/j2mevm.cpp:152
     uint64_t g_gc_array_refs_scanned = 0;                    // was src/j2mevm.cpp:153
     uint64_t g_gc_cycles = 0;                                // was src/j2mevm.cpp:153
+    int g_gc_last_live = 0;                                  // Batch 3: live object count after last GC (not serialized)
     std::deque<Obj> g_heap = std::deque<Obj>(1);             // was src/j2mevm.cpp:180 (slot 0 = null)
     std::vector<int> g_free;                                 // was src/j2mevm.cpp:181
     std::vector<std::pair<std::vector<Frame>*, JavaThreadContext*>> g_root_stacks;  // was src/j2mevm.cpp:220
@@ -100,6 +104,10 @@ struct RenderStorage {  // c6 RenderSurface: 80 inventory items (74 here + 6 in 
     uint64_t g_m3g_native_matrices = 0;  // was src/m3g_geometry.h
     bool g_m3g_prep241_enabled = true;  // was src/m3g_image241.h
     bool g_m3g_mesh242_enabled = true;  // was src/m3g_mesh242.h
+    bool g_m3g_submesh242_enabled = false;  // was src/m3g_submesh242.h (A1, default OFF)
+    bool g_m3g_half_fused_enabled = false;  // src/m3g_submesh242.h (fused batch half, default OFF)
+    m3g_fill::State m3g_primitive_fill;  // M3G fill and target transfer policy; not serialized
+    m3g_a2_backup::State m3g_a2_backup;  // A2 snapshot policy/counters, not serialized
     bool g_host_boundary242_enabled = true;  // was src/m3g_mesh242.h
     uint64_t g_m3g_native_triangles = 0;  // was src/m3g_native.h
     uint64_t g_m3g_native_pixels = 0;  // was src/m3g_native.h
@@ -117,6 +125,12 @@ struct RenderStorage {  // c6 RenderSurface: 80 inventory items (74 here + 6 in 
     uint64_t g_m3g_texture238_declined = 0;  // was src/m3g_texture238.h
     uint64_t m3g_assembly242_gathered = 0;  // was src/m3g_assembly242.h (m3g_assembly242::gathered)
     uint64_t m3g_assembly242_culled = 0;  // was src/m3g_assembly242.h (m3g_assembly242::culled)
+    uint64_t m3g_submesh242_calls = 0;  // was src/m3g_submesh242.h (m3g_submesh242::calls)
+    uint64_t m3g_submesh242_triangles = 0;  // was src/m3g_submesh242.h (m3g_submesh242::triangles)
+    uint64_t m3g_submesh242_culled = 0;  // was src/m3g_submesh242.h (m3g_submesh242::culled)
+    uint64_t m3g_submesh242_declines = 0;  // was src/m3g_submesh242.h (m3g_submesh242::declines)
+    uint64_t m3g_submesh242_pool_short = 0;  // was src/m3g_submesh242.h (m3g_submesh242::pool_short)
+    uint64_t m3g_submesh242_near_clip = 0;  // was src/m3g_submesh242.h (m3g_submesh242::near_clip)
     uint64_t m3g_assembly242_emitted = 0;  // was src/m3g_assembly242.h (m3g_assembly242::emitted)
     uint64_t m3g_assembly242_declines = 0;  // was src/m3g_assembly242.h (m3g_assembly242::declines)
     m3g_image241::Stats m3g_image241_stats;  // was src/m3g_image241.h (m3g_image241::stats)
@@ -327,6 +341,27 @@ struct ExecStorage {  // c4: 66 inventory fields (54 here + 12 in ctx) + new g_s
     uint64_t g_poll_calls = 0;
     uint64_t g_poll_gate_reads = 0;
     uint64_t g_poll_wait_us = 0;
+    // R93: Thread.sleep accounting, in the same exec-domain struct as the poll
+    // gate counter so the light reporter can window-delta both without a
+    // second virtual-memory round trip.
+    uint64_t g_sleep_wait_us = 0;
+    uint64_t g_sleep_calls = 0;
+    uint64_t g_invoke_us = 0;
+    uint64_t g_invoke_pre_us = 0;   // R112: wall time in top-level invoke dispatch (diagnostic)
+    uint64_t g_invoke_calls = 0;
+    int g_invoke_depth = 0;
+    uint64_t g_bridge_us = 0;
+    uint64_t g_bridge_calls = 0;
+    int g_bridge_depth = 0;
+    uint64_t g_bridge_inpaint_us = 0;
+    uint64_t g_bridge_outpaint_us = 0;
+    uint64_t g_service_us = 0;
+    uint64_t g_service_calls = 0;
+    uint64_t g_paint_sum_us = 0;
+    bridge_top_table g_bridge_top;
+    bool g_timing_on = false;
+    // R111: diagnostic per-opcode dispatch histogram (only when g_timing_on).
+    op_hist_table g_op_hist = {};
     uint64_t g_poll_waits = 0;
     GameClock g_game_clock;
     int g_game_clock_mode = -1;
@@ -413,6 +448,11 @@ static void platform_atexit_close() noexcept {
 #if defined(J2ME_HOST_SWITCH) || defined(J2ME_HOST_VITA)
     (void)p.g_audio_sink.shutdown();  // was ~SwitchAudioSink / ~VitaAudioSink
 #endif
+#if !defined(J2ME_HOST_VITA)
     if (p.g_log.is_open()) p.g_log.flush();  // was ~ofstream (flush; the OS closes the descriptor)
+#endif
+    // Vita's logger owns the captured stream. Its explicit/atexit shutdown is
+    // the only flusher: a failed native join must not trigger concurrent I/O.
+    // VMStorageCell deliberately retains storage even on that failure path.
 }
 }  // namespace j2me_vmstate

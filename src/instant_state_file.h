@@ -3,6 +3,9 @@
 #include <cerrno>
 #include <cstdio>
 #include <string>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 // Keep a complete old record until the replacement commits. FAT may reject
 // replacement with EEXIST; a missing main file recovers the journal on load.
@@ -45,6 +48,20 @@ inline int flush_output(FILE* f) {
     return std::fflush(f);
 #endif
 }
+inline int sync_output(FILE* f) {
+#ifdef INSTANT_STATE_SYNC
+    return INSTANT_STATE_SYNC(f);
+#elif !defined(_WIN32)
+    const int fd = fileno(f);
+    if (fd < 0) return -1;
+    if (fsync(fd) == 0) return 0;
+    if (errno == EINVAL || errno == ENOSYS || errno == EROFS) return 0;
+    return -1;
+#else
+    (void)f;
+    return 0;
+#endif
+}
 inline bool read(const std::string& path, std::string& bytes, bool& missing) {
     errno = 0;
     FILE* f = std::fopen(path.c_str(), "rb");
@@ -54,8 +71,21 @@ inline bool read(const std::string& path, std::string& bytes, bool& missing) {
     char block[16384];
     size_t n;
     // Bound malformed files before allocating their full contents.
+#if defined(J2ME_HOST_VITA)
+    constexpr size_t limit = 64u * 1024u * 1024u;
+#else
     constexpr size_t limit = 256u * 1024u * 1024u;
+#endif
     bool too_large = false;
+    if (std::fseek(f, 0, SEEK_END) == 0) {
+        const long sz = std::ftell(f);
+        if (sz > 0) {
+            if (size_t(sz) > limit) { std::fclose(f); return false; }
+            result.reserve(size_t(sz));
+        }
+        std::clearerr(f);
+        (void)std::fseek(f, 0, SEEK_SET);
+    }
     while ((n = std::fread(block, 1, sizeof(block), f)) != 0) {
         if (n > limit - result.size()) { too_large = true; break; }
         result.append(block, n);
@@ -85,6 +115,7 @@ inline bool save(const std::string& path, const std::string& bytes) {
     if (!f) return false;
     bool failed = write_output(bytes, f) != bytes.size();
     failed = flush_output(f) != 0 || failed;
+    if (!failed) failed = sync_output(f) != 0;
     failed = close_output(f) != 0 || failed;
     if (failed) { std::remove(tmp.c_str()); return false; }
     if (rename_file(tmp, path) != 0) {
