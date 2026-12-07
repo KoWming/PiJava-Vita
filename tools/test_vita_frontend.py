@@ -231,6 +231,28 @@ int main(){
     keys.update({53},emit);assert(edges.size()==3&&edges.back()==std::make_pair(-1,true));
     keys.clear(emit);assert(edges.size()==4&&edges.back()==std::make_pair(53,true));
     keys.clear(emit);assert(edges.size()==4);
+    {
+        Keys latched;edges.clear();
+        auto deliver=[&](std::vector<int> codes){latched.update(std::move(codes),emit);};
+        // 1-frame (16 ms) tap stays held across a 60 ms 15-FPS sleep, then releases cleanly.
+        latched.poll_latched({-5},true,0,10,deliver);
+        assert(edges.size()==1&&edges.back()==std::make_pair(-5,false));
+        latched.poll_latched({},true,16000,10,deliver);assert(edges.size()==1);
+        latched.poll_latched({},true,50000,11,deliver);assert(edges.size()==1);
+        latched.poll_latched({},true,83000,12,deliver);
+        assert(edges.size()==2&&edges.back()==std::make_pair(-5,true));
+        // Rapid tap A -> tap B flushes release(A) strictly before press(B).
+        edges.clear();
+        latched.poll_latched({52},true,100000,20,deliver);
+        latched.poll_latched({},true,116000,20,deliver);
+        latched.poll_latched({53},true,132000,20,deliver);
+        assert(edges.size()==3&&edges[0]==std::make_pair(52,false)&&
+               edges[1]==std::make_pair(52,true)&&edges[2]==std::make_pair(53,false));
+        // Long hold (>=90 ms) releases immediately with zero extra delay.
+        latched.poll_latched({53},true,230000,22,deliver);
+        latched.poll_latched({},true,246000,22,deliver);
+        assert(edges.size()==4&&edges.back()==std::make_pair(53,true));
+    }
     Repeat repeat;assert(repeat.poll(1,1,0)==1);assert(repeat.poll(1,1,359)==0);
     assert(repeat.poll(1,1,360)==1&&repeat.poll(1,1,449)==0&&repeat.poll(1,1,450)==1);
     assert(repeat.poll(0,1,451)==0&&repeat.poll(2,1,452)==2&&repeat.poll(2,1,900)==0);

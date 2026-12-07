@@ -11,6 +11,9 @@
 #include <vector>
 #ifdef __SWITCH__
 #include <switch.h>
+#elif defined(__vita__)
+#include <psp2/appmgr.h>
+#include <psp2/io/devctl.h>
 #else
 #include <sys/statvfs.h>
 #endif
@@ -122,6 +125,34 @@ inline bool list_stores(const std::string& directory, std::vector<std::string>& 
     return true;
 }
 
+inline std::string vita_mount_device(const std::string& path) {
+    const size_t colon = path.find(':');
+    if (colon == std::string::npos || colon == 0) return "ux0:";
+    const size_t slash = path.find('/');
+    if (slash != std::string::npos && slash < colon) return "ux0:";
+    return path.substr(0, colon + 1);
+}
+
+template <class DevctlQuery, class AppMgrQuery>
+inline bool vita_query_free_bytes(const std::string& directory, uint64_t& bytes, uint64_t& block,
+                                  DevctlQuery&& devctl_query, AppMgrQuery&& appmgr_query) {
+    const std::string dev = vita_mount_device(directory);
+    int64_t devctl_free = -1;
+    uint64_t devctl_cluster = 0;
+    if (devctl_query(dev.c_str(), devctl_free, devctl_cluster) && devctl_free >= 0) {
+        bytes = uint64_t(devctl_free);
+        block = devctl_cluster > 0 ? devctl_cluster : 1;
+        return true;
+    }
+    uint64_t max_size = 0, free_size = 0;
+    if (appmgr_query(dev.c_str(), max_size, free_size)) {
+        bytes = free_size;
+        block = 1;
+        return true;
+    }
+    return false;
+}
+
 inline bool free_bytes(const std::string& directory, uint64_t& bytes, uint64_t& block) {
 #ifdef __SWITCH__
     FsFileSystem* fs = nullptr;
@@ -131,6 +162,25 @@ inline bool free_bytes(const std::string& directory, uint64_t& bytes, uint64_t& 
     if (R_FAILED(fsFsGetFreeSpace(fs, path, &available)) || available < 0) return false;
     bytes = uint64_t(available);
     block = 1; // libnx reports free bytes, without an allocation-unit query.
+    return true;
+#elif defined(__vita__)
+    struct stat st{};
+    if (stat(directory.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    // Bypass VitaSDK newlib statvfs(): it leaks a 1 KiB __realpath() buffer,
+    // falls off int statvfs() without returning 0 (returning non-zero f_bavail),
+    // and lacks sceAppMgrGetDevInfo() fallback when usermode sceIoDevctl fails.
+    return vita_query_free_bytes(
+        directory, bytes, block,
+        [](const char* dev, int64_t& free_out, uint64_t& cluster_out) {
+            SceIoDevInfo info{};
+            if (sceIoDevctl(dev, 0x3001, nullptr, 0, &info, sizeof(info)) < 0) return false;
+            free_out = int64_t(info.free_size);
+            cluster_out = uint64_t(info.cluster_size);
+            return true;
+        },
+        [](const char* dev, uint64_t& max_out, uint64_t& free_out) {
+            return sceAppMgrGetDevInfo(dev, &max_out, &free_out) >= 0;
+        });
 #else
     struct statvfs space;
     if (statvfs(directory.c_str(), &space) != 0 || (space.f_flag & ST_RDONLY)) return false;
@@ -138,8 +188,8 @@ inline bool free_bytes(const std::string& directory, uint64_t& bytes, uint64_t& 
     if (block == 0) return false;
     uint64_t blocks = uint64_t(space.f_bavail);
     bytes = blocks > UINT64_MAX / block ? UINT64_MAX : blocks * block;
-#endif
     return true;
+#endif
 }
 inline int growth_available(uint64_t bytes, uint64_t block, int current_size, uint64_t legacy_backup = 0) {
     if (current_size < 0 || block == 0) return 0;

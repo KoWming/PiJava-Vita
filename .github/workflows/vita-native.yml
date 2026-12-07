@@ -81,6 +81,7 @@ jobs:
           python3 -B tools/test_vita_jar_budget.py
           python3 -B tools/test_vita_boundary.py
           python3 -B tools/test_vita_frontend.py
+          python3 -B tools/test_vita_rms_and_tap_input.py
 
       - name: Native Vita bounded logger and audio worker tests
         run: |

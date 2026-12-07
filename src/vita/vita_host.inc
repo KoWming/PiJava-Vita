@@ -1087,7 +1087,19 @@ static void game_input(const SceCtrlData& pad,const SceTouchData& touch,const Sc
         }
     }
     const auto wanted=host_keymap::codes(s.mapping,standard_game_keys(),inputs);
-    direct.insert(direct.end(),wanted.begin(),wanted.end());deliver_codes(std::move(direct));
+    direct.insert(direct.end(),wanted.begin(),wanted.end());
+    int physical_actions=0;
+    for(int code:direct){const int action=game_key_action(code);if(action)physical_actions|=1<<action;}
+    bool suppress_key_events=false;
+    if(Value* suppress=game_canvas_state(VMS_RS(g_current),"suppressKeyEvents","Z"))suppress_key_events=suppress->i!=0;
+    const bool latch_taps=VMS_EXEC(g_thread_live)&&!VMS_PLAT(g_host_paused)&&
+        VMS_EXEC(g_midlet_state)==MidletState::Active&&!suppress_key_events;
+    s.keys.poll_latched(std::move(direct),latch_taps,paint_clock_us(),uint64_t(VMS_RS(g_game_frames)),
+        [](std::vector<int> codes){deliver_codes(std::move(codes));});
+    // GameCanvas.getKeyStates() already latches single-frame taps via keyLatched,
+    // so keep keyHeld tied strictly to currently held physical inputs.
+    VMS_PLAT(g_key_states)=(VMS_PLAT(g_host_paused)||VMS_EXEC(g_midlet_state)!=MidletState::Active)?0:physical_actions;
+    if(Value* held=game_canvas_state(VMS_RS(g_current),"keyHeld"))held->i=VMS_PLAT(g_key_states);
 }
 static void editor_result(host_keymap::Result result) {
     using host_keymap::Result;

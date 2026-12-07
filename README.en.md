@@ -16,7 +16,7 @@ See [README.md](README.md) (Chinese) for real UI screenshots, controls, director
 export VITASDK=/usr/local/vitasdk
 python3 -B tools/build.py --vita --vita-preflight
 python3 -B tools/build.py --vita --frozen-java
-python3 -B tools/vita_verify.py build/PiJava-Vita-v0.85.vpk --title-id PJAV00001
+python3 -B tools/vita_verify.py build/PiJava-Vita-v0.86.vpk --title-id PJAV00001
 ```
 
 ## License

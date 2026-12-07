@@ -5,6 +5,10 @@
 
 ---
 
+## v0.86 (`APP_VER 00.86`) — 2026-12-07
+- **修复 PS Vita 存储剩余空间查询失效（部分游戏按 `确认` / `5键` 无法开启新游戏）**：`j2me_rms::free_bytes` 新增原生 `__vita__` 分支，彻底绕过 VitaSDK newlib `statvfs()` 漏返回 `0` 与每次调用泄漏 1 KiB `__realpath` 缓冲的缺陷；自动解析挂载分区前缀（默认 `ux0:`），优先调用 `sceIoDevctl(dev, 0x3001)` 获取精确剩余容量与簇大小，受限时自动回退至 `sceAppMgrGetDevInfo`，解决《宠物王国》系列、《九天仙梦》、《天下第一》等校验 `RecordStore.getSizeAvailable()` 的游戏无法进入新游戏的问题。
+- **修复 15 FPS 轮询型游戏触屏/短按吞键**：`vita_frontend::Keys::poll_latched` 为带后台工作线程的 `Canvas` / `FullCanvas` / `GameCanvas(false)` 游戏新增亚帧短按释放保护（最长 `90 ms` 或经历 `2` 个渲染帧回合后自动释放），长按松手 `0 ms` 即时释放，连续切键严格先释放旧键再触发新键，并保持 `GameCanvas.getKeyStates()` 物理按住位零延迟。
+
 ## v0.85 (`APP_VER 00.85`) — 2026-12-06
 - **M3G 通用 POT Mipmap 三核整帧光栅与视锥预裁剪扩容**：新增 `run_half_mip_pot_general`（支持 Gouraud 顶点色、双包裹模式、全部 `Texture2D` 调制混合、`currAlphaFactor` 及 `CompositingMode` `REPLACE`/`ALPHA`），将带顶点色与混合的 POT Mipmap 子网格纳入数学包络免备份直写与 `QueueBatch` 三核 8 行水平条带并行队列；局部 AABB 包围盒缓存由 32 槽扩至 512 槽，视锥预裁剪门槛下调至 `>=4` 顶点；新增 `Node.getTransformTo` 内建与 `Vector.indexOf(String/Integer)` 值相等快路径。
 - **三核 NEON 目标缓冲桥接与深度清零去重**：`_readTarget`/`_writeTarget` 升级为 16 像素 ARMv7 NEON 向量交织转换并启用三核 `parallel_3way` 分片；对刚经 `_fillShort(..., 32767)` 清零的 `depthBuffer` 自动跳过紧接的全屏 `Graphics3D.clear` 重复写入。

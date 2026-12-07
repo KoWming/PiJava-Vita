@@ -155,14 +155,14 @@ vdpm install libvita2d
 # 2. 工具链与生产资源预检
 python3 -B tools/build.py --vita --vita-preflight
 
-# 3. 编译并打包 VPK（默认读取根目录 VERSION 文件，生成 build/PiJava-Vita-v0.85.vpk）
+# 3. 编译并打包 VPK（默认读取根目录 VERSION 文件，生成 build/PiJava-Vita-v0.86.vpk）
 python3 -B tools/build.py --vita --frozen-java
 
 # 4. 也可以显式指定发布版本号构建（若重新编译 java/ 源码可去掉 --frozen-java，需安装 JDK 8+）
-python3 -B tools/build.py --vita --vita-release-version v0.85
+python3 -B tools/build.py --vita --vita-release-version v0.86
 
 # 5. 校验生成的 VPK 包结构、ELF 段安全余量与许可证完整性
-python3 -B tools/vita_verify.py build/PiJava-Vita-v0.85.vpk --title-id PJAV00001
+python3 -B tools/vita_verify.py build/PiJava-Vita-v0.86.vpk --title-id PJAV00001
 ```
 
 版本演进与历史优化明细请参阅根目录 [PORTLOG.md](PORTLOG.md)。
