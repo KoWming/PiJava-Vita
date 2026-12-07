@@ -66,28 +66,26 @@ jobs:
           fi
           info="$(python3 -B tools/build.py --print-vita-version "${raw_ver}")"
           echo "Resolved Vita version metadata: ${info}"
-          python3 -B -c '
+          python3 -B - "${info}" <<'PY'
           import json, os, sys
           data = json.loads(sys.argv[1])
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"release_tag={data[\"release_tag\"]}\n")
-              out.write(f"app_version={data[\"app_version\"]}\n")
-              out.write(f"vpk_name={data[\"vpk_name\"]}\n")
-          ' "${info}"
+              for key in ("release_tag", "app_version", "vpk_name"):
+                  out.write(key + "=" + str(data[key]) + "\n")
+          PY
 
-      - name: Prepare VitaSDK directory
+      - name: Configure VitaSDK environment paths
         run: |
-          sudo mkdir -p /usr/local/vitasdk
-          sudo chown -R "$(id -u):$(id -g)" /usr/local/vitasdk
-          echo "VITASDK=/usr/local/vitasdk" >> "$GITHUB_ENV"
-          echo "/usr/local/vitasdk/bin" >> "$GITHUB_PATH"
+          vitasdk_dir="${HOME}/vitasdk"
+          echo "VITASDK=${vitasdk_dir}" >> "$GITHUB_ENV"
+          echo "${vitasdk_dir}/bin" >> "$GITHUB_PATH"
 
       - name: Cache VitaSDK toolchain and portlibs
         id: cache-vitasdk
         uses: actions/cache@v4
         with:
-          path: /usr/local/vitasdk
-          key: vitasdk-ubuntu24-libvita2d-v1
+          path: ~/vitasdk
+          key: vitasdk-ubuntu24-libvita2d-v2
 
       - name: Install VitaSDK and libvita2d via vdpm
         if: steps.cache-vitasdk.outputs.cache-hit != 'true'
@@ -95,18 +93,17 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends curl git bzip2 xz-utils zstd ca-certificates
-          rm -rf /tmp/vdpm
+          rm -rf /tmp/vdpm "${VITASDK}"
           git clone --depth=1 https://github.com/vitasdk/vdpm.git /tmp/vdpm
-          cd /tmp/vdpm
-          VITASDK=/usr/local/vitasdk INSTALLDIR=/usr/local/vitasdk ./bootstrap-vitasdk.sh
-          export PATH="/usr/local/vitasdk/bin:$PATH"
-          vdpm install libvita2d
+          VDPM_NONINTERACTIVE=1 /tmp/vdpm/bootstrap-vitasdk.sh --install-dir "${VITASDK}"
+          VDPM_NONINTERACTIVE=1 "${VITASDK}/bin/vdpm" install libvita2d
           rm -rf /tmp/vdpm
 
       - name: Run VitaSDK preflight and packaging checks
         run: |
           set -euo pipefail
           python3 -B -m unittest discover -s tools -p 'test_vita_packaging.py' -v
+          python3 -B tools/test_vita_log.py
           python3 -B tools/build.py --vita --vita-preflight --vita-release-version "${{ steps.meta.outputs.release_tag }}"
 
       - name: Build and package PS Vita VPK
@@ -199,20 +196,34 @@ jobs:
           fi
 
           notes_file="$(mktemp)"
-          cat > "${notes_file}" <<EOF
-          ## Pi Java Vita ${RELEASE_TAG} (APP_VER \`${APP_VER}\`)
+          python3 -B - "${notes_file}" <<'PY'
+          import os, sys
+          from pathlib import Path
 
-          - **安装包文件**：\`${VPK_NAME}\`（\`${VPK_BYTES}\` bytes）
-          - **SHA-256**：\`${VPK_SHA}\`
-          - **PS Vita Title ID**：\`PJAV00001\`（\`APP_VER = ${APP_VER}\`）
-          - **构建提交**：\`${COMMIT_SHA}\`
-          - **上游项目**：[incuryou/PiJava](https://github.com/incuryou/PiJava)（AI 辅助移植至 PlayStation Vita）
+          tag = os.environ["RELEASE_TAG"]
+          app_ver = os.environ["APP_VER"]
+          vpk_name = os.environ["VPK_NAME"]
+          vpk_bytes = os.environ["VPK_BYTES"]
+          vpk_sha = os.environ["VPK_SHA"]
+          commit = os.environ["COMMIT_SHA"]
 
-          ### 安装与使用说明
-          1. 使用 VitaShell 安装 \`${VPK_NAME}\`（覆盖升级前建议备份 \`ux0:data/PiJava/\`）。
-          2. 将您合法拥有使用权的 J2ME 游戏（\`.jar\` / 可选同名 \`.jad\`）放入 \`ux0:data/PiJava/games/\`。
-          3. **声明**：本安装包与代码仓库均不包含任何游戏 ROM / JAR 资源本体。
-          EOF
+          lines = [
+              f"## Pi Java Vita {tag} (APP_VER `{app_ver}`)",
+              "",
+              f"- **安装包文件**：`{vpk_name}`（`{vpk_bytes}` bytes）",
+              f"- **SHA-256**：`{vpk_sha}`",
+              f"- **PS Vita Title ID**：`PJAV00001`（`APP_VER = {app_ver}`）",
+              f"- **构建提交**：`{commit}`",
+              "- **上游项目**：[incuryou/PiJava](https://github.com/incuryou/PiJava)（AI 辅助移植至 PlayStation Vita）",
+              "",
+              "### 安装与使用说明",
+              f"1. 使用 VitaShell 安装 `{vpk_name}`（覆盖升级前建议备份 `ux0:data/PiJava/`）。",
+              "2. 下载 `data.zip`（https://pan.quark.cn/s/3c579897179c?pwd=c213 ，提取码：`c213`）解压至 `ux0:` 下覆盖 `/data` 目录，或将合法拥有的 `.jar` 游戏放入 `ux0:data/PiJava/games/`。",
+              "3. **声明**：本安装包与代码仓库均不包含任何游戏 ROM / JAR 资源本体。",
+              "",
+          ]
+          Path(sys.argv[1]).write_text("\n".join(lines), encoding="utf-8")
+          PY
 
           if [ "${release_exists}" -eq 1 ]; then
             gh release upload "${RELEASE_TAG}" "${vpk_path}" "${sha_path}" --clobber

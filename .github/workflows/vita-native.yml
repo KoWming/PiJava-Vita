@@ -84,7 +84,7 @@ jobs:
 
       - name: Native Vita bounded logger and audio worker tests
         run: |
-          python3 -B tools/test_vita_log.py
+          python3 -B tools/test_vita_log.py --no-sdk
           python3 -B src/vita/vita_audio_test.py
           python3 -B tools/test_vita_audio_idle.py
 
