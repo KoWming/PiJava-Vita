@@ -44,7 +44,7 @@
 - **PS Vita 三核 Cortex-A9 SMP + ARMv7 NEON 深度性能优化**
   - **软件 3D 加速（JSR-184 M3G & MascotCapsule Micro3D v3）**：内置完整 337 个引导类库；M3G 采用 `QueueBatch` 渲染队列整帧三核 8 行条带并行光栅化、ARMv7 NEON 4 像素透视/混合/光照内核、512 槽局部 AABB 8 角点视锥预裁剪及零堆分配原生 `Object3D.animate` / `SkinnedMesh` / `Group.pick`；Micro3D v3 配备 SHA-256 校验的全新原生 C++/NEON/三核分带后端（完整覆盖 8 种仿射着色器 × 4 种混合模式与顶点光照排序）。
   - **GXM 3 槽环形纹理、2D NEON 光栅与并行 GC（`P7GC`）**：双缓冲 60 Hz 交换链稳态零 GPU 栅栏等待并消除未缓存 CDRAM 回读；`PagedStore` 分页堆存储与 `16 KiB` L1I 友好解释器内核搭配 TTAS/三核并行标记清扫 GC；2D Blitter、字形缓存、6 种显示滤镜查表与 `ScanlinesDX` 三核 NEON 全面向量化。
-  - **独立线程音频与异步 I/O 消峰**：独立 `PiJavaAudioOut` 无锁环形音频线程负责 WAV / MIDI 容错分段软合成输出；后台 `PiJavaIconWorker` 异步解析并持久化 `icons.cache`；后台 `PiJavaRmsWorker` 自动去重合并 `ux0:` RMS 存档写入，消除存储卡同步写盘造成的长帧卡顿。
+  - **独立线程音频、高保真 GM 合成 / SoundFont (`.sf2`) 与异步 I/O 消峰**：独立 `PiJavaAudioOut` 无锁环形音频线程负责音频合成输出，内置 128 乐器 2-OP FM/减法 GM 合成器 + 全套滤波打击乐组（含 Hi-Hat 止音组、RPN 弯音范围、CC1 颤音、GM 感知曲线与软限幅）及 PCM 8/16/24-bit、IMA-ADPCM、MS-ADPCM、A-law、μ-law WAV 原生解码，并支持放入 `ux0:data/PiJava/soundfont.sf2` 启用真实 SoundFont 2 采样回放；后台 `PiJavaIconWorker` 与 `PiJavaRmsWorker` 异步落盘消除长帧卡顿。
 - **即时存档、数值修改、多入口选择与纯应用内检索**
   - 支持带 SHA-256 完整性校验的 **`J2S5` / `J2S6` 即时存档**（游戏库按 `□` 直接恢复进度）、**跨章节游戏 RMS 存档继承**（按 `△`）、游戏内 **「修改数值」（Game Data Editor）**、**多 MIDlet 入口选择器**、硬件 **0°/90°/180°/270° 旋转** 与每游戏独立三槽按键映射。
   - 纯应用内渲染中文拼音首字母 **`A-Z / #` 快速定位** 与 **游戏收藏夹**，不依赖系统原生输入法对话框，兼顾稳定性与千款游戏库秒级检索。
@@ -76,6 +76,7 @@ ux0:data/PiJava/
 ├── menu.cfg        # 遮罩、滤镜、显示缩放、帧数开关与列表排序配置
 ├── speed.cfg       # 按游戏保存的目标帧率档位 (原生 / 30 / 60)
 ├── keymap.cfg      # 全局与单游戏独立三槽按键映射配置
+├── soundfont.sf2   # （可选）用户自行放入的外部 GM SoundFont 2 音色库（亦支持 gm.sf2，<=32 MiB）
 └── logs/           # 运行诊断日志 (j2me-vm.log)
 ```
 
@@ -155,14 +156,14 @@ vdpm install libvita2d
 # 2. 工具链与生产资源预检
 python3 -B tools/build.py --vita --vita-preflight
 
-# 3. 编译并打包 VPK（默认读取根目录 VERSION 文件，生成 build/PiJava-Vita-v0.87.vpk）
+# 3. 编译并打包 VPK（默认读取根目录 VERSION 文件，生成 build/PiJava-Vita-v0.88.vpk）
 python3 -B tools/build.py --vita --frozen-java
 
 # 4. 也可以显式指定发布版本号构建（若重新编译 java/ 源码可去掉 --frozen-java，需安装 JDK 8+）
-python3 -B tools/build.py --vita --vita-release-version v0.87
+python3 -B tools/build.py --vita --vita-release-version v0.88
 
 # 5. 校验生成的 VPK 包结构、ELF 段安全余量与许可证完整性
-python3 -B tools/vita_verify.py build/PiJava-Vita-v0.87.vpk --title-id PJAV00001
+python3 -B tools/vita_verify.py build/PiJava-Vita-v0.88.vpk --title-id PJAV00001
 ```
 
 版本演进与历史优化明细请参阅根目录 [PORTLOG.md](PORTLOG.md)。
@@ -172,8 +173,8 @@ python3 -B tools/vita_verify.py build/PiJava-Vita-v0.87.vpk --title-id PJAV00001
 本仓库已配置 [`.github/workflows/vita-release.yml`](.github/workflows/vita-release.yml) 自动化发布流水线：
 
 - **自动触发方式（任选其一）**：
-  1. **版本文件更新提交**：修改根目录 [`VERSION`](VERSION) 文件中的版本号（例如由 `v0.86` 更新为 `v0.87`）并推送到 `main` 或 `master` 分支，工作流检测到该版本尚未发布 Release 时，会自动构建、校验并创建对应版本的最新 GitHub Release；
-  2. **推送 Git 版本标签**：直接推送 `v*` 标签（例如 `git tag v0.87 && git push --tags`），工作流自动以该标签版本号构建并发布 GitHub Release；
+  1. **版本文件更新提交**：修改根目录 [`VERSION`](VERSION) 文件中的版本号（例如由 `v0.87` 更新为 `v0.88`）并推送到 `main` 或 `master` 分支，工作流检测到该版本尚未发布 Release 时，会自动构建、校验并创建对应版本的最新 GitHub Release；
+  2. **推送 Git 版本标签**：直接推送 `v*` 标签（例如 `git tag v0.88 && git push --tags`），工作流自动以该标签版本号构建并发布 GitHub Release；
   3. **手动触发**：在 GitHub Actions 页面选择 `Build and Release PS Vita VPK` 点击 `Run workflow`。
 - **带版本号的安装包命名与安全门禁**：
   - 自动产出的安装包文件名固定包含发布版本号：**`PiJava-Vita-<版本号>.vpk`**（附带同名 `.vpk.sha256` 校验文件），同时自动将版本号同步写入 `sce_sys/param.sfo` 的 `APP_VER`。

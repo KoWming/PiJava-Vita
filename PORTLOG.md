@@ -5,6 +5,16 @@
 
 ---
 
+## v0.88 (`APP_VER 00.88`) — 2026-12-17
+- **修复 MIDI 音乐音色失真与打击乐白噪声问题（Issue #1）**：
+  - 全新内置 **128 乐器 2-OP FM / 减法 GM 合成器**（[gm_synth.h](src/gm_synth.h)），为钢琴/电钢、风琴、过载/失真电吉他、拨弦/Slap/合成贝斯、弦乐合奏、铜管膨胀、萨克斯/长笛、方波/锯齿/五度合成主音等全部 128 种 GM 音色提供独立波形、调制衰减与 ADSR 包络。
+  - 完整实现 **第 10 通道（Channel 9）GM 滤波打击乐组**（底鼓、军鼓、边击、三连拍手、二阶高通金属踩镲/吊镲/叮叮镲、通鼓、牛铃、拉丁打击乐、木鱼、三角铁等），修复 J2ME 短 `Note-Off` 误斩断鼓点的问题并加入标准 **Hi-Hat 止音组**（Closed/Pedal Hi-Hat 42/44 自动平滑切停 Open Hi-Hat 46）。
+  - 修正 MIDI 混音与控制器语义：采用标准 **GM 平方感知力度/音量/表情曲线**、支持 **RPN 0,0 弯音范围**（CC 101/100/6/38）、**CC 1 调制轮颤音**、同音重触发防叠音、优先回收已释放音符的智能复音抢占（64/96 复音）与软膝主限幅器（彻底消除高复音硬削波爆音）；支持 `ux0:data/PiJava/midi-synth-legacy.enable` 临时回退旧合成器对照。
+- **新增零依赖原生 SoundFont 2.01 (`.sf2`) 采样音色引擎**（[sf2_synth.h](src/sf2_synth.h)）：
+  - 启动时自动探测 `ux0:data/PiJava/soundfont.sf2`（或 `gm.sf2`、`soundfonts/gm.sf2`，安全上限 `32 MiB`），完整支持预设/乐器 Zone 继承、立体声双区声像、循环采样、AHDSR 包络、低通滤波、Bank 128 打击乐与 `exclusiveClass` 止音组；未放置 `.sf2` 时无缝使用新版内置 GM 合成器。
+- **内置零依赖压缩 WAV 解码器**（[audio_engine.h](src/audio_engine.h)）：
+  - `parseWav()` 新增支持 **PCM 24-bit**、**IMA-ADPCM (`0x0011` 单/双声道)**、**MS-ADPCM (`0x0002` 单/双声道)**、**ITU G.711 A-law (`0x0006`)**、**μ-law (`0x0007`)** 及 **`WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`)**，补齐 Vita 端压缩 WAV 音效兼容；新增 [test_audio_synth_and_sf2.py](tools/test_audio_synth_and_sf2.py) O2 + ASan/UBSan 回归并接入 CI。
+
 ## v0.87 (`APP_VER 00.87`) — 2026-12-17
 - **上游 `v0.2.130-R53-fit12` 三批特性完整同步（引导类库扩至 `337` 个 `.class`）**：
   - 新增 `javax.microedition.io.file`（FileConnection）、`javax.microedition.pim`、`javax.microedition.pki`、`javax.microedition.sensor`、`CustomItem`、`BufferedInputStream`/`FilterInputStream`、JSR-82 蓝牙扩展、厂商背光/震动接口及规范 `PlayerEvent` 异步回调，保持 `J2S5`/`J2S6` 即时存档兼容与 `Canvas` 触屏钩子完整。

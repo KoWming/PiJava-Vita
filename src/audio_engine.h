@@ -1,9 +1,13 @@
 #ifndef J2ME_AUDIO_ENGINE_H
 #define J2ME_AUDIO_ENGINE_H
 #include "p7_worker.h"
-// Original implementation. File semantics follow MIDI Association SMF 1.0 and
-// Microsoft RIFF PCM. No third-party synthesizer, soundfont or source is embedded.
-// 48 kHz stereo, main-thread only. GM programs are approximate harmonic timbres.
+// Original implementation. File semantics follow MIDI Association SMF 1.0,
+// SoundFont 2.01 (.sf2), and Microsoft RIFF WAV (PCM, IMA-ADPCM, MS-ADPCM,
+// A-law, u-law). No third-party synthesizer, soundfont or source is embedded.
+// 48 kHz stereo: built-in 128-program GM FM/subtractive synth + filtered drum
+// kit, with optional external .sf2 wavetable override.
+#include "gm_synth.h"
+#include "sf2_synth.h"
 #include "nokia_ott236.h"
 #include <algorithm>
 #include <array>
@@ -22,22 +26,39 @@ public:
     static constexpr int SampleRate = 48000;
     static constexpr int Closed = 0, Prefetched = 300, Started = 400;
     using Decoder=bool(*)(const std::vector<uint8_t>&,const std::string&,std::vector<int16_t>&,uint32_t&,int&,std::string&);
-    static constexpr size_t MaxHandles = 64, MaxVoices = 64;
+    static constexpr size_t MaxHandles = 64, MaxVoices = 96;
 private:
     Decoder decoder_=nullptr;
     static constexpr size_t MaxBytes = 8 * 1024 * 1024, MaxTotalBytes = 32 * 1024 * 1024;
     static constexpr size_t MaxEvents = 100000;
     static constexpr uint64_t MaxFrames = uint64_t(SampleRate) * 7200;
     struct Event { uint64_t at = 0; uint32_t order = 0; uint32_t tempo = 0; uint8_t status = 0, a = 0, b = 0; };
-    struct Channel { int program = 0, volume = 100, expression = 127, pan = 64, bend = 8192; bool sustain = false; double bendScale = 1.0, panLeft = 0.70431739445081454, panRight = 0.70988520753289097; };
-    struct Voice { bool active = false, held = false, released = false; int channel = 0, note = 0, velocity = 0, program = 0; uint64_t begin = 0, release = 0; double phase = 0, envelope = 0; uint32_t noise = 1; };
+    struct Channel {
+        int program = 0, volume = 100, expression = 127, pan = 64, bend = 8192;
+        int bankMsb = 0, bankLsb = 0, modulation = 0;
+        int rpnMsb = 127, rpnLsb = 127;
+        int bendRangeSemisInt = 2, bendRangeCents = 0;
+        double bendRangeSemis = 2.0;
+        bool sustain = false;
+        double bendScale = 1.0, panLeft = 0.70431739445081454, panRight = 0.70988520753289097;
+    };
+    struct Voice {
+        bool active = false, held = false, released = false, choked = false, useSf2 = false;
+        uint8_t exclusiveClass = 0;
+        int channel = 0, note = 0, velocity = 0, program = 0;
+        uint64_t begin = 0, release = 0;
+        double phase = 0, envelope = 0;
+        uint32_t noise = 1;
+        j2me_gm::VoiceState gm{};
+        j2me_sf2::VoiceState sf2{};
+    };
     struct Player {
         int handle = 0, state = Prefetched, volume = 100, loops = 1, remaining = 1;
         int rate = 100000, rateFraction = 0;
         uint64_t frame = 0, frames = 0; size_t cursor = 0, bytes = 0;
         bool midi = false; uint32_t pcmRate = 0; int pcmChannels = 0;
         std::vector<int16_t> pcm; std::vector<Event> events;
-        std::array<Channel,16> channels{}; std::array<Voice,32> voices{};
+        std::array<Channel,16> channels{}; std::array<Voice,64> voices{};
     };
     std::array<Player,MaxHandles> players_{};
     std::array<double,2048> sine_{}; std::array<double,128> frequencies_{};
@@ -45,6 +66,8 @@ private:
     double prog16TailStep_ = 1.0, kickFreqStep_ = 1.0;
     std::deque<int> ends_; int nextHandle_ = 1; size_t totalBytes_ = 0; bool paused_ = false;
     bool fastSynth_ = true;
+    bool enhancedSynth_ = true;
+    j2me_sf2::SoundFont sf2_{};
     bool lastLoadTolerant_ = false; // 0.2.123 P3 diagnostics only
     using LockFn = void(*)(void*);
     LockFn lockFn_ = nullptr, unlockFn_ = nullptr;
@@ -206,17 +229,181 @@ private:
         p.events=std::move(relaxed.events);p.frames=relaxed.frames;p.midi=true;
         e.clear();if(tolerant)*tolerant=true;return true;
     }
+    static int16_t decodeAlaw(uint8_t v) noexcept {
+        v ^= 0x55u;
+        int t = int(v & 0x0Fu) << 4;
+        const int seg = int((v & 0x70u) >> 4);
+        if (seg == 0) t += 8;
+        else if (seg == 1) t += 0x108;
+        else t = (t + 0x108) << (seg - 1);
+        return int16_t((v & 0x80u) ? t : -t);
+    }
+    static int16_t decodeUlaw(uint8_t v) noexcept {
+        v = uint8_t(~v);
+        int t = (int(v & 0x0Fu) << 3) + 0x84;
+        t <<= int((v & 0x70u) >> 4);
+        return int16_t((v & 0x80u) ? (0x84 - t) : (t - 0x84));
+    }
+    static bool decodeImaAdpcm(const uint8_t* src, size_t len, uint16_t channels, uint16_t align, std::vector<int16_t>& out, std::string& e) {
+        static constexpr int kIndexTab[16] = {-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8};
+        static constexpr int kStepTab[89] = {
+            7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,
+            130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,
+            1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,
+            5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,
+            27086,29794,32767
+        };
+        const size_t headerBytes = size_t(channels) * 4u;
+        if (align < headerBytes || ((align - headerBytes) % (size_t(channels) * 4u)) != 0)
+            return fail(e, "invalid IMA-ADPCM block align");
+        const size_t blocks = len / align;
+        if (!blocks) return fail(e, "empty IMA-ADPCM WAV data");
+        const size_t samplesPerBlock = 1u + ((size_t(align) - headerBytes) / size_t(channels)) * 2u;
+        const size_t totalSamples = blocks * samplesPerBlock * size_t(channels);
+        if (totalSamples == 0 || totalSamples > MaxTotalBytes / sizeof(int16_t))
+            return fail(e, "IMA-ADPCM WAV size limit exceeded");
+        out.clear();
+        out.reserve(totalSamples);
+        auto stepNibble = [&](int& pred, int& idx, int nib) -> int16_t {
+            const int step = kStepTab[idx];
+            int diff = step >> 3;
+            if (nib & 1) diff += step >> 2;
+            if (nib & 2) diff += step >> 1;
+            if (nib & 4) diff += step;
+            pred += (nib & 8) ? -diff : diff;
+            pred = std::max(-32768, std::min(32767, pred));
+            idx = std::max(0, std::min(88, idx + kIndexTab[nib & 15]));
+            return int16_t(pred);
+        };
+        for (size_t blk = 0; blk < blocks; ++blk) {
+            const uint8_t* p = src + blk * align;
+            int pred[2]{0, 0}, idx[2]{0, 0};
+            for (int c = 0; c < channels; ++c) {
+                const uint16_t raw = le16(p + c * 4);
+                pred[c] = raw <= 32767u ? int(raw) : int(raw) - 65536;
+                idx[c] = std::max(0, std::min(88, int(p[c * 4 + 2])));
+                out.push_back(int16_t(pred[c]));
+            }
+            size_t pos = headerBytes;
+            if (channels == 1) {
+                while (pos < align) {
+                    const uint8_t byte = p[pos++];
+                    out.push_back(stepNibble(pred[0], idx[0], byte & 0x0Fu));
+                    out.push_back(stepNibble(pred[0], idx[0], byte >> 4));
+                }
+            } else {
+                while (pos + 8u <= align) {
+                    int16_t ch0[8], ch1[8];
+                    for (int k = 0; k < 4; ++k) {
+                        const uint8_t b0 = p[pos + size_t(k)];
+                        const uint8_t b1 = p[pos + 4u + size_t(k)];
+                        ch0[k * 2] = stepNibble(pred[0], idx[0], b0 & 0x0Fu);
+                        ch0[k * 2 + 1] = stepNibble(pred[0], idx[0], b0 >> 4);
+                        ch1[k * 2] = stepNibble(pred[1], idx[1], b1 & 0x0Fu);
+                        ch1[k * 2 + 1] = stepNibble(pred[1], idx[1], b1 >> 4);
+                    }
+                    for (int k = 0; k < 8; ++k) { out.push_back(ch0[k]); out.push_back(ch1[k]); }
+                    pos += 8u;
+                }
+            }
+        }
+        return !out.empty();
+    }
+    static bool decodeMsAdpcm(const uint8_t* src, size_t len, uint16_t channels, uint16_t align,
+                              const std::vector<std::pair<int,int>>& coefs, std::vector<int16_t>& out, std::string& e) {
+        static constexpr int kAdapt[16] = {230,230,230,230,307,409,512,614,768,614,512,409,307,230,230,230};
+        const size_t headerBytes = size_t(channels) * 7u;
+        if (align < headerBytes || coefs.empty()) return fail(e, "invalid MS-ADPCM parameters");
+        const size_t blocks = len / align;
+        if (!blocks) return fail(e, "empty MS-ADPCM WAV data");
+        const size_t nibbleBytes = align - headerBytes;
+        const size_t samplesPerBlock = 2u + (nibbleBytes * 2u) / size_t(channels);
+        const size_t totalSamples = blocks * samplesPerBlock * size_t(channels);
+        if (totalSamples == 0 || totalSamples > MaxTotalBytes / sizeof(int16_t))
+            return fail(e, "MS-ADPCM WAV size limit exceeded");
+        out.clear();
+        out.reserve(totalSamples);
+        auto s16 = [](const uint8_t* ptr) -> int {
+            const uint16_t v = le16(ptr);
+            return v <= 32767u ? int(v) : int(v) - 65536;
+        };
+        for (size_t blk = 0; blk < blocks; ++blk) {
+            const uint8_t* p = src + blk * align;
+            int c1[2]{0, 0}, c2[2]{0, 0}, delta[2]{16, 16}, samp1[2]{0, 0}, samp2[2]{0, 0};
+            size_t pos = 0;
+            for (int c = 0; c < channels; ++c) {
+                const size_t pi = std::min<size_t>(p[pos++], coefs.size() - 1u);
+                c1[c] = coefs[pi].first; c2[c] = coefs[pi].second;
+            }
+            for (int c = 0; c < channels; ++c) { delta[c] = std::max(16, s16(p + pos)); pos += 2; }
+            for (int c = 0; c < channels; ++c) { samp1[c] = s16(p + pos); pos += 2; }
+            for (int c = 0; c < channels; ++c) { samp2[c] = s16(p + pos); pos += 2; }
+            for (int c = 0; c < channels; ++c) out.push_back(int16_t(samp2[c]));
+            for (int c = 0; c < channels; ++c) out.push_back(int16_t(samp1[c]));
+            int ch = 0;
+            while (pos < align) {
+                const uint8_t byte = p[pos++];
+                const int nibs[2] = {int(byte >> 4), int(byte & 0x0Fu)};
+                for (int k = 0; k < 2; ++k) {
+                    const int nib = nibs[k];
+                    const int snib = (nib & 8) ? (nib - 16) : nib;
+                    int pred = ((samp1[ch] * c1[ch]) + (samp2[ch] * c2[ch])) / 256;
+                    pred += snib * delta[ch];
+                    pred = std::max(-32768, std::min(32767, pred));
+                    samp2[ch] = samp1[ch];
+                    samp1[ch] = pred;
+                    delta[ch] = std::max(16, (delta[ch] * kAdapt[nib]) / 256);
+                    out.push_back(int16_t(pred));
+                    if (channels == 2) ch ^= 1;
+                }
+            }
+        }
+        return !out.empty();
+    }
     static bool parseWav(const std::vector<uint8_t>& b, Player& p, std::string& e) {
         if(b.size()<12||std::memcmp(&b[8],"WAVE",4))return fail(e,"invalid WAV header");
         uint32_t riff=le32(&b[4]);if(riff<4||uint64_t(riff)+8>b.size())return fail(e,"truncated WAV RIFF");
-        size_t end=size_t(riff)+8,pos=12,data=0,length=0;uint16_t channels=0,bits=0,align=0;uint32_t rate=0;bool fmt=false,hasData=false;
+        size_t end=size_t(riff)+8,pos=12,data=0,length=0;
+        uint16_t formatTag=0,channels=0,bits=0,align=0;uint32_t rate=0;
+        bool fmt=false,hasData=false;
+        std::vector<std::pair<int,int>> msCoefs = {{256,0},{512,-256},{0,0},{192,64},{240,0},{460,-208},{392,-232}};
         while(pos<end) {
             if(end-pos<8)return fail(e,"truncated WAV chunk");
             uint32_t n=le32(&b[pos+4]);size_t payload=pos+8;if(n>end-payload)return fail(e,"truncated WAV chunk payload");
-            if(!std::memcmp(&b[pos],"fmt ",4)) {if(fmt||n<16)return fail(e,"invalid WAV format chunk");if(le16(&b[payload])!=1)return fail(e,"only PCM WAV is supported");
+            if(!std::memcmp(&b[pos],"fmt ",4)) {
+                if(fmt||n<16)return fail(e,"invalid WAV format chunk");
+                formatTag=le16(&b[payload]);
                 channels=le16(&b[payload+2]);rate=le32(&b[payload+4]);align=le16(&b[payload+12]);bits=le16(&b[payload+14]);
-                if((channels!=1&&channels!=2)||(bits!=8&&bits!=16)||rate<1000||rate>192000||align!=channels*(bits/8)||le32(&b[payload+8])!=rate*align)return fail(e,"invalid WAV PCM parameters");
-                fmt=true;}
+                // Unwrap WAVE_FORMAT_EXTENSIBLE when SubFormat GUID is PCM / A-law / u-law.
+                if(formatTag==0xFFFEu&&n>=40) {
+                    static constexpr uint8_t kGuidTail[14]={0x00,0x00,0x10,0x00,0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71};
+                    if(!std::memcmp(&b[payload+26],kGuidTail,12)) formatTag=le16(&b[payload+24]);
+                }
+                if((channels!=1&&channels!=2)||rate<1000||rate>192000)return fail(e,"invalid WAV PCM parameters");
+                if(formatTag==1) {
+                    if((bits!=8&&bits!=16&&bits!=24)||align!=channels*(bits/8))return fail(e,"invalid WAV PCM parameters");
+                } else if(formatTag==6||formatTag==7) {
+                    if(bits!=8||align!=channels)return fail(e,"invalid WAV companded parameters");
+                } else if(formatTag==0x0011u) {
+                    if(bits!=4||align<channels*4)return fail(e,"invalid IMA-ADPCM WAV parameters");
+                } else if(formatTag==0x0002u) {
+                    if(bits!=4||align<channels*7)return fail(e,"invalid MS-ADPCM WAV parameters");
+                    if(n>=22) {
+                        const uint16_t numCoef=le16(&b[payload+20]);
+                        if(numCoef>=7&&numCoef<=32&&size_t(22)+size_t(numCoef)*4u<=size_t(n)) {
+                            msCoefs.clear();msCoefs.reserve(numCoef);
+                            for(uint16_t ci=0;ci<numCoef;++ci) {
+                                const uint16_t r1=le16(&b[payload+22+ci*4]);
+                                const uint16_t r2=le16(&b[payload+24+ci*4]);
+                                msCoefs.emplace_back(r1<=32767u?int(r1):int(r1)-65536, r2<=32767u?int(r2):int(r2)-65536);
+                            }
+                        }
+                    }
+                } else {
+                    return fail(e,"only PCM WAV is supported");
+                }
+                fmt=true;
+            }
             if(!std::memcmp(&b[pos],"data",4)) {if(hasData)return fail(e,"multiple WAV data chunks are unsupported");data=payload;length=n;hasData=true;}
             size_t padded=size_t(n)+(n&1);
             // Some shipped PCM8 assets omit only the final data-chunk pad byte.
@@ -228,11 +415,40 @@ private:
             }
             pos=payload+padded;
         }
-        if(!fmt||!hasData||!length||length%align)return fail(e,"missing or incomplete WAV PCM data");
-        p.pcm.resize(length/(bits/8));
-        for(size_t i=0;i<p.pcm.size();++i) {if(bits==8)p.pcm[i]=int16_t((int(b[data+i])-128)*256);else {uint16_t v=le16(&b[data+i*2]);p.pcm[i]=int16_t(v<=32767?int(v):int(v)-65536);}}
-        p.pcmRate=rate;p.pcmChannels=channels;p.frames=(uint64_t(length/align)*SampleRate+rate-1)/rate;
-        if(p.frames>MaxFrames)return fail(e,"WAV duration limit exceeded");
+        if(!fmt||!hasData||!length)return fail(e,"missing or incomplete WAV PCM data");
+        if(formatTag==1) {
+            if(length%align)return fail(e,"missing or incomplete WAV PCM data");
+            const size_t bytesPerSample = bits / 8u;
+            const size_t totalSamples = length / bytesPerSample;
+            if(totalSamples > MaxTotalBytes / sizeof(int16_t)) return fail(e,"WAV duration limit exceeded");
+            p.pcm.resize(totalSamples);
+            if(bits==8) {
+                for(size_t i=0;i<totalSamples;++i) p.pcm[i]=int16_t((int(b[data+i])-128)*256);
+            } else if(bits==16) {
+                for(size_t i=0;i<totalSamples;++i) {uint16_t v=le16(&b[data+i*2]);p.pcm[i]=int16_t(v<=32767?int(v):int(v)-65536);}
+            } else {
+                for(size_t i=0;i<totalSamples;++i) {
+                    const uint8_t* q=&b[data+i*3];
+                    uint32_t uv=uint32_t(q[0])|(uint32_t(q[1])<<8)|(uint32_t(q[2])<<16);
+                    if(uv&0x800000u)uv|=0xFF000000u;
+                    p.pcm[i]=int16_t(static_cast<int32_t>(uv)>>8);
+                }
+            }
+        } else if(formatTag==6||formatTag==7) {
+            if(length%align)return fail(e,"missing or incomplete WAV PCM data");
+            if(length > MaxTotalBytes / sizeof(int16_t)) return fail(e,"WAV duration limit exceeded");
+            p.pcm.resize(length);
+            if(formatTag==6) for(size_t i=0;i<length;++i) p.pcm[i]=decodeAlaw(b[data+i]);
+            else for(size_t i=0;i<length;++i) p.pcm[i]=decodeUlaw(b[data+i]);
+        } else if(formatTag==0x0011u) {
+            if(!decodeImaAdpcm(&b[data],length,channels,align,p.pcm,e)) return false;
+        } else if(formatTag==0x0002u) {
+            if(!decodeMsAdpcm(&b[data],length,channels,align,msCoefs,p.pcm,e)) return false;
+        }
+        p.pcmRate=rate;p.pcmChannels=channels;
+        const size_t sampleFrames = p.pcm.size() / size_t(channels);
+        p.frames=(uint64_t(sampleFrames)*SampleRate+rate-1)/rate;
+        if(!p.frames||p.frames>MaxFrames)return fail(e,"WAV duration limit exceeded");
         return true;
     }
     Player* player(int h) {for(auto& p:players_)if(p.handle==h&&h>0)return &p;return nullptr;}
@@ -241,27 +457,136 @@ private:
     static void rewind(Player& p) {p.frame=0;p.rateFraction=0;p.cursor=0;p.channels={};p.voices={};}
     static void releaseVoice(Voice& v,uint64_t at) {if(!v.released){v.released=true;v.release=at;}v.held=false;}
     size_t activeVoices() const {size_t n=0;for(const auto& p:players_)for(const auto& v:p.voices)n+=v.active;return n;}
+    static void updateBendScale(Channel& ch) noexcept {
+        const double semis = (double(ch.bend - 8192) / 8192.0) * ch.bendRangeSemis;
+        ch.bendScale = std::pow(2.0, semis / 12.0);
+    }
+    Voice* allocateVoice(Player& p) noexcept {
+        for (auto& v : p.voices) if (!v.active) return &v;
+        // Prefer stealing an already-released/choked voice (quietest/oldest first)
+        // before stealing an active foreground note.
+        Voice* bestRel = nullptr;
+        for (auto& v : p.voices) {
+            if (v.active && (v.released || v.choked)) {
+                if (!bestRel || v.release < bestRel->release) bestRel = &v;
+            }
+        }
+        if (bestRel) return bestRel;
+        Voice* oldest = nullptr;
+        for (auto& v : p.voices) if (v.active && (!oldest || v.begin < oldest->begin)) oldest = &v;
+        return oldest;
+    }
     void dispatch(Player& p,const Event& ev) {
         if(!ev.status)return;
         int c=ev.status&15,kind=ev.status&0xf0;auto& ch=p.channels[size_t(c)];
         if(kind==0xc0)ch.program=ev.a;
-        else if(kind==0xe0){ch.bend=ev.a|(int(ev.b)<<7);ch.bendScale=std::pow(2.0,(ch.bend-8192)/8192.0/6.0);}
+        else if(kind==0xe0){ch.bend=ev.a|(int(ev.b)<<7);updateBendScale(ch);}
         else if(kind==0xb0) {
-            if(ev.a==7)ch.volume=ev.b;else if(ev.a==11)ch.expression=ev.b;else if(ev.a==10){ch.pan=ev.b;ch.panLeft=std::sqrt(1-ev.b/127.0);ch.panRight=std::sqrt(ev.b/127.0);}
+            if(ev.a==0)ch.bankMsb=ev.b;
+            else if(ev.a==32)ch.bankLsb=ev.b;
+            else if(ev.a==1)ch.modulation=ev.b;
+            else if(ev.a==7)ch.volume=ev.b;
+            else if(ev.a==11)ch.expression=ev.b;
+            else if(ev.a==10){ch.pan=ev.b;ch.panLeft=std::sqrt(1-ev.b/127.0);ch.panRight=std::sqrt(ev.b/127.0);}
+            else if(ev.a==101)ch.rpnMsb=ev.b;
+            else if(ev.a==100)ch.rpnLsb=ev.b;
+            else if(ev.a==99||ev.a==98){ch.rpnMsb=127;ch.rpnLsb=127;}
+            else if(ev.a==6){
+                if(ch.rpnMsb==0&&ch.rpnLsb==0){
+                    ch.bendRangeSemisInt=ev.b;
+                    ch.bendRangeSemis=std::max(0.0,std::min(48.0,double(ch.bendRangeSemisInt)+double(ch.bendRangeCents)/100.0));
+                    updateBendScale(ch);
+                }
+            } else if(ev.a==38){
+                if(ch.rpnMsb==0&&ch.rpnLsb==0){
+                    ch.bendRangeCents=ev.b;
+                    ch.bendRangeSemis=std::max(0.0,std::min(48.0,double(ch.bendRangeSemisInt)+double(ch.bendRangeCents)/100.0));
+                    updateBendScale(ch);
+                }
+            }
             else if(ev.a==64){bool held=ch.sustain;ch.sustain=ev.b>=64;if(held&&!ch.sustain)for(auto& v:p.voices)if(v.active&&v.channel==c&&v.held)releaseVoice(v,ev.at);}
             else if(ev.a==120){for(auto& v:p.voices)if(v.channel==c)v.active=false;}
             else if(ev.a==123){for(auto& v:p.voices)if(v.active&&v.channel==c){if(ch.sustain)v.held=true;else releaseVoice(v,ev.at);}}
-            else if(ev.a==121){ch.volume=100;ch.expression=127;ch.pan=64;ch.bend=8192;ch.bendScale=1;ch.panLeft=0.70431739445081454;ch.panRight=0.70988520753289097;ch.sustain=false;for(auto& v:p.voices)if(v.active&&v.channel==c&&v.held)releaseVoice(v,ev.at);}
-        } else if(kind==0x80||(kind==0x90&&!ev.b)) {
-            for(auto& v:p.voices)if(v.active&&v.channel==c&&v.note==ev.a&&!v.released&&!v.held){if(ch.sustain)v.held=true;else releaseVoice(v,ev.at);break;}
-        } else if(kind==0x90) {
-            for(auto& v:p.voices)if(v.active&&((v.released&&ev.at>=v.release&&ev.at-v.release>=3840)||(v.channel==9&&ev.at>=v.begin&&ev.at-v.begin>SampleRate)))v.active=false;
-            Voice* chosen=nullptr;for(auto& v:p.voices)if(!v.active){chosen=&v;break;}
-            if(!chosen||activeVoices()>=MaxVoices) {
-                chosen=nullptr;for(auto& v:p.voices)if(v.active&&(!chosen||v.begin<chosen->begin))chosen=&v;
-                if(!chosen)return; // Global polyphony is full; never exceed its bound.
+            else if(ev.a==121){
+                ch.volume=100;ch.expression=127;ch.pan=64;ch.bend=8192;ch.modulation=0;
+                ch.rpnMsb=127;ch.rpnLsb=127;ch.bendRangeSemisInt=2;ch.bendRangeCents=0;ch.bendRangeSemis=2.0;
+                ch.bendScale=1;ch.panLeft=0.70431739445081454;ch.panRight=0.70988520753289097;ch.sustain=false;
+                for(auto& v:p.voices)if(v.active&&v.channel==c&&v.held)releaseVoice(v,ev.at);
             }
-            *chosen=Voice{};chosen->active=true;chosen->channel=c;chosen->note=ev.a;chosen->velocity=ev.b;chosen->program=ch.program;chosen->begin=ev.at;chosen->noise=uint32_t(ev.at)^uint32_t(ev.a*31337+1);
+        } else if(kind==0x80||(kind==0x90&&!ev.b)) {
+            for(auto& v:p.voices) {
+                if(!v.active||v.channel!=c||v.note!=ev.a||v.released||v.held) continue;
+                // GM Channel 10 (index 9) percussion is one-shot (except looped SF2 zones).
+                if(enhancedSynth_&&c==9&&(!v.useSf2||!v.sf2.zone||v.sf2.zone->sampleMode==0)) continue;
+                if(ch.sustain) v.held=true; else releaseVoice(v,ev.at);
+                // Release all layered SF2 zones of this note (or single GM voice).
+                if(!v.useSf2) break;
+            }
+        } else if(kind==0x90) {
+            // Reap voices that have already finished release / max drum lifetime.
+            for(auto& v:p.voices) {
+                if(!v.active) continue;
+                if(v.useSf2) { if(v.sf2.stage>=6) v.active=false; }
+                else if(!enhancedSynth_) {
+                    if((v.released&&ev.at>=v.release&&ev.at-v.release>=3840)||(v.channel==9&&ev.at>=v.begin&&ev.at-v.begin>SampleRate)) v.active=false;
+                }
+            }
+            // Gently dampen re-triggered identical (channel, note) to prevent phase stacking/clipping.
+            if(enhancedSynth_) {
+                for(auto& v:p.voices) {
+                    if(v.active&&v.channel==c&&v.note==ev.a&&!v.released) {
+                        releaseVoice(v,ev.at);
+                        if(c==9) v.choked=true;
+                    }
+                }
+            }
+            // SoundFont 2 playback path when a valid .sf2 is loaded and enhancedSynth_ is enabled.
+            if(enhancedSynth_&&sf2_.loaded()) {
+                const j2me_sf2::ResolvedZone* zones[j2me_sf2::kMaxZonesPerNote]{};
+                const int bank=(c==9)?128:ch.bankMsb;
+                const size_t nZones=sf2_.matchZones(bank,ch.program,ev.a,ev.b,zones);
+                if(nZones>0) {
+                    for(size_t zi=0;zi<nZones;++zi) {
+                        const j2me_sf2::ResolvedZone& z=*zones[zi];
+                        if(z.exclusiveClass!=0) {
+                            for(auto& v:p.voices) {
+                                if(v.active&&v.channel==c&&v.exclusiveClass==z.exclusiveClass&&!v.choked) {
+                                    releaseVoice(v,ev.at); v.choked=true;
+                                }
+                            }
+                        }
+                        Voice* chosen=allocateVoice(p);
+                        if(!chosen) break;
+                        *chosen=Voice{};
+                        chosen->active=true;chosen->useSf2=true;chosen->exclusiveClass=z.exclusiveClass;
+                        chosen->channel=c;chosen->note=ev.a;
+                        chosen->velocity=z.velOverride>=0?int(z.velOverride):int(ev.b);
+                        chosen->program=ch.program;chosen->begin=ev.at;
+                        sf2_.initVoice(chosen->sf2,z,ev.a);
+                    }
+                    return;
+                }
+            }
+            // Built-in GM FM/subtractive synth (or legacy fallback): apply GM drum choke groups.
+            const uint8_t chokeGrp=(enhancedSynth_&&c==9)?j2me_gm::drumChokeGroup(ev.a):0;
+            if(chokeGrp!=0) {
+                for(auto& v:p.voices) {
+                    if(v.active&&v.channel==9&&v.exclusiveClass==chokeGrp&&!v.choked) {
+                        releaseVoice(v,ev.at); v.choked=true;
+                    }
+                }
+            }
+            Voice* chosen=nullptr;
+            if(activeVoices()<MaxVoices) {
+                for(auto& v:p.voices)if(!v.active){chosen=&v;break;}
+            }
+            if(!chosen) chosen=allocateVoice(p);
+            if(!chosen) return;
+            *chosen=Voice{};
+            chosen->active=true;chosen->channel=c;chosen->note=ev.a;chosen->velocity=ev.b;
+            chosen->program=ch.program;chosen->begin=ev.at;chosen->exclusiveClass=chokeGrp;
+            chosen->noise=uint32_t(ev.at)^uint32_t(ev.a*31337+1);
+            chosen->gm.noise=chosen->noise?chosen->noise:1u;
         }
     }
     double sine(double phase) const {return sine_[size_t(phase*2048)&2047];}
@@ -289,8 +614,31 @@ private:
     }
     void seekInternal(Player& p,uint64_t at) {
         rewind(p);p.frame=std::min(at,p.frames);
-        if(p.midi) {while(p.cursor<p.events.size()&&p.events[p.cursor].at<=p.frame)dispatch(p,p.events[p.cursor++]);
-            for(auto& v:p.voices)if(v.active){double age=double(p.frame-v.begin)/SampleRate;v.phase=std::fmod(age*frequencies_[size_t(v.note)],1.0);if((v.released&&p.frame-v.release>=3840)||(v.channel==9&&age>1))v.active=false;}}
+        if(p.midi) {
+            while(p.cursor<p.events.size()&&p.events[p.cursor].at<=p.frame)dispatch(p,p.events[p.cursor++]);
+            for(auto& v:p.voices) {
+                if(!v.active) continue;
+                const uint64_t ageFrames = p.frame >= v.begin ? (p.frame - v.begin) : 0;
+                const double age = double(ageFrames) / SampleRate;
+                if(enhancedSynth_) {
+                    if(v.useSf2) {
+                        if(v.released || v.choked) v.active = false;
+                        else if(ageFrames > 0) {
+                            const auto& ch = p.channels[size_t(v.channel)];
+                            if(!sf2_.renderVoice(v.sf2, false, false, float(ch.bendScale), float(ch.modulation) / 127.0f, 0.0f, float(ch.pan) / 127.0f, size_t(std::min<uint64_t>(ageFrames, SampleRate * 4u)), nullptr, nullptr))
+                                v.active = false;
+                        }
+                    } else {
+                        v.gm.phase = float(std::fmod(age * frequencies_[size_t(v.note)], 1.0));
+                        if((v.released && p.frame >= v.release && p.frame - v.release >= SampleRate) || (v.channel == 9 && age > 1.5))
+                            v.active = false;
+                    }
+                } else {
+                    v.phase=std::fmod(age*frequencies_[size_t(v.note)],1.0);
+                    if((v.released&&p.frame-v.release>=3840)||(v.channel==9&&age>1))v.active=false;
+                }
+            }
+        }
     }
     static int16_t quantize(double x) {x=std::max(-1.0,std::min(1.0,x));return int16_t(std::lrint(x*32767));}
     static int16_t quantizeFast(double x) {
@@ -300,8 +648,47 @@ private:
         const double scaled = x * 32767.0;
         return int16_t(scaled >= 0.0 ? int32_t(scaled + 0.5) : int32_t(scaled - 0.5));
     }
+    static int16_t quantizeLimited(double x) noexcept {
+        if (!(x >= -1e9 && x <= 1e9)) return 0;
+        const float lim = j2me_gm::softLimit(float(x));
+        const float scaled = lim * 32767.0f;
+        return int16_t(scaled >= 0.0f ? int32_t(scaled + 0.5f) : int32_t(scaled - 0.5f));
+    }
     void renderVoiceSegment(Player& p, Voice& v, size_t seg, double* mixL, double* mixR) {
         if (!v.active || seg == 0) return;
+        if (enhancedSynth_) {
+            const auto& ch = p.channels[size_t(v.channel)];
+            const float pVol = float(p.volume) * 0.01f;
+            const float chGain = j2me_gm::gmVelocityCurve(v.velocity)
+                               * j2me_gm::gmCurve(ch.volume)
+                               * j2me_gm::gmCurve(ch.expression)
+                               * pVol;
+            const float modWheel = float(ch.modulation) * (1.0f / 127.0f);
+            if (v.useSf2 && sf2_.loaded()) {
+                const bool alive = sf2_.renderVoice(
+                    v.sf2, v.released, v.choked,
+                    float(ch.bendScale), modWheel,
+                    chGain * 0.44f, float(ch.pan) * (1.0f / 127.0f),
+                    seg, mixL, mixR
+                );
+                v.envelope = double(v.sf2.envVal);
+                if (!alive) v.active = false;
+                return;
+            }
+            const uint64_t age0 = p.frame >= v.begin ? (p.frame - v.begin) : 0;
+            const uint64_t rel0 = (v.released && p.frame >= v.release) ? (p.frame - v.release) : 0;
+            const float baseGain = chGain * 0.36f;
+            const bool alive = j2me_gm::renderVoice(
+                v.gm, v.program, v.note, v.channel == 9,
+                age0, v.released, rel0,
+                float(ch.bendScale), modWheel,
+                baseGain * float(ch.panLeft), baseGain * float(ch.panRight),
+                seg, mixL, mixR
+            );
+            v.envelope = double(v.gm.lastEnv);
+            if (!alive) v.active = false;
+            return;
+        }
         if (p.frame < v.begin || (v.released && p.frame < v.release)) {
             const uint64_t savedFrame = p.frame;
             const auto& ch = p.channels[size_t(v.channel)];
@@ -515,13 +902,19 @@ private:
                 if(p.state!=Started)continue;
                 double l=0,r=0;
                 if(p.midi) {while(p.cursor<p.events.size()&&p.events[p.cursor].at<=p.frame)dispatch(p,p.events[p.cursor++]);
-                    for(auto& v:p.voices)if(v.active) {double sample=voiceSample(p,v);const auto& channel=p.channels[size_t(v.channel)];l+=sample*channel.panLeft;r+=sample*channel.panRight;}}
-                else {uint64_t pos=p.frame*p.pcmRate;size_t index=size_t(pos/SampleRate);double fraction=double(pos%SampleRate)/SampleRate;
+                    if(enhancedSynth_) {
+                        for(auto& v:p.voices)if(v.active) renderVoiceSegment(p,v,1,stereo?&l:nullptr,stereo?&r:nullptr);
+                        left+=l;right+=r;
+                    } else {
+                        for(auto& v:p.voices)if(v.active) {double sample=voiceSample(p,v);const auto& channel=p.channels[size_t(v.channel)];l+=sample*channel.panLeft;r+=sample*channel.panRight;}
+                        left+=l*(p.volume/100.0);right+=r*(p.volume/100.0);
+                    }
+                } else {uint64_t pos=p.frame*p.pcmRate;size_t index=size_t(pos/SampleRate);double fraction=double(pos%SampleRate)/SampleRate;
                     if(p.rateFraction){fraction+=double(p.rateFraction)*p.pcmRate/(100000.0*SampleRate);index+=size_t(fraction);fraction-=size_t(fraction);}
                     size_t count=p.pcm.size()/size_t(p.pcmChannels);size_t next=std::min(index+1,count-1);index=std::min(index,count-1);
                     l=(p.pcm[index*size_t(p.pcmChannels)]*(1-fraction)+p.pcm[next*size_t(p.pcmChannels)]*fraction)/32768.0;
-                    if(p.pcmChannels==2)r=(p.pcm[index*2+1]*(1-fraction)+p.pcm[next*2+1]*fraction)/32768.0;else r=l;}
-                left+=l*(p.volume/100.0);right+=r*(p.volume/100.0);
+                    if(p.pcmChannels==2)r=(p.pcm[index*2+1]*(1-fraction)+p.pcm[next*2+1]*fraction)/32768.0;else r=l;
+                    left+=l*(p.volume/100.0);right+=r*(p.volume/100.0);}
                 p.rateFraction+=p.rate;p.frame+=uint64_t(p.rateFraction/100000);p.rateFraction%=100000;
                 // A >1x step may consume the last frame of more than one short loop.
                 while(p.frame>p.frames && (p.remaining==-1 || p.remaining>1)) {
@@ -531,7 +924,7 @@ private:
                 }
                 if(p.frame>=p.frames&&p.remaining==1){p.frame=p.frames;p.rateFraction=0;p.state=Prefetched;p.voices={};if(ends_.size()<64)ends_.push_back(p.handle);}
             }
-            if(stereo){stereo[f*2]=quantize(left);stereo[f*2+1]=quantize(right);}
+            if(stereo){stereo[f*2]=enhancedSynth_?quantizeLimited(left):quantize(left);stereo[f*2+1]=enhancedSynth_?quantizeLimited(right):quantize(right);}
         }
     }
     void renderFast(int16_t* stereo, size_t frames, Player* const* active, size_t activeCount) {
@@ -605,14 +998,18 @@ private:
                         }
                     } else if (p.midi) {
                         // Non-1.0x rate MIDI: seg == 1, preserve exact reference step.
-                        const double pVol = p.volume / 100.0;
-                        double l = 0, r = 0;
-                        for (auto& v : p.voices) if (v.active) {
-                            double sample = voiceSample(p, v);
-                            const auto& channel = p.channels[size_t(v.channel)];
-                            l += sample * channel.panLeft; r += sample * channel.panRight;
+                        if (enhancedSynth_) {
+                            for (auto& v : p.voices) if (v.active) renderVoiceSegment(p, v, 1, segL, segR);
+                        } else {
+                            const double pVol = p.volume / 100.0;
+                            double l = 0, r = 0;
+                            for (auto& v : p.voices) if (v.active) {
+                                double sample = voiceSample(p, v);
+                                const auto& channel = p.channels[size_t(v.channel)];
+                                l += sample * channel.panLeft; r += sample * channel.panRight;
+                            }
+                            if (segL) { segL[0] += l * pVol; segR[0] += r * pVol; }
                         }
-                        if (segL) { segL[0] += l * pVol; segR[0] += r * pVol; }
                         p.rateFraction += p.rate; p.frame += uint64_t(p.rateFraction / 100000); p.rateFraction %= 100000;
                         while (p.frame > p.frames && (p.remaining == -1 || p.remaining > 1)) {
                             if (p.remaining > 1) --p.remaining;
@@ -675,9 +1072,16 @@ private:
             }
             if (stereo) {
                 int16_t* dst = stereo + base * 2;
-                for (size_t i = 0; i < chunk; ++i) {
-                    dst[i * 2] = quantizeFast(mixL[i]);
-                    dst[i * 2 + 1] = quantizeFast(mixR[i]);
+                if (enhancedSynth_) {
+                    for (size_t i = 0; i < chunk; ++i) {
+                        dst[i * 2] = quantizeLimited(mixL[i]);
+                        dst[i * 2 + 1] = quantizeLimited(mixR[i]);
+                    }
+                } else {
+                    for (size_t i = 0; i < chunk; ++i) {
+                        dst[i * 2] = quantizeFast(mixL[i]);
+                        dst[i * 2 + 1] = quantizeFast(mixR[i]);
+                    }
                 }
             }
         }
@@ -695,6 +1099,37 @@ public:
     }
     void setFastSynth(bool enabled) { LockGuard lk(this); fastSynth_ = enabled; }
     bool fastSynth() const { LockGuard lk(this); return fastSynth_; }
+    void setEnhancedSynth(bool enabled) {
+        LockGuard lk(this);
+        enhancedSynth_ = enabled;
+        for (auto& p : players_) if (p.handle && p.midi) p.voices = {};
+    }
+    bool enhancedSynth() const { LockGuard lk(this); return enhancedSynth_; }
+    bool loadSoundFontFile(const std::string& path, std::string& error) {
+        j2me_sf2::SoundFont next;
+        if (!next.loadFromFile(path, error)) return false;
+        LockGuard lk(this);
+        for (auto& p : players_) if (p.handle && p.midi) p.voices = {};
+        sf2_ = std::move(next);
+        return true;
+    }
+    bool loadSoundFontMemory(const uint8_t* data, size_t size, std::string& error, const std::string& label = "") {
+        j2me_sf2::SoundFont next;
+        if (!next.loadFromMemory(data, size, error, label)) return false;
+        LockGuard lk(this);
+        for (auto& p : players_) if (p.handle && p.midi) p.voices = {};
+        sf2_ = std::move(next);
+        return true;
+    }
+    void clearSoundFont() {
+        LockGuard lk(this);
+        for (auto& p : players_) if (p.handle && p.midi) p.voices = {};
+        sf2_.clear();
+    }
+    bool hasSoundFont() const { LockGuard lk(this); return sf2_.loaded(); }
+    size_t soundFontPresets() const { LockGuard lk(this); return sf2_.presetCount(); }
+    size_t soundFontSamples() const { LockGuard lk(this); return sf2_.sampleCount(); }
+    std::string soundFontPath() const { LockGuard lk(this); return sf2_.sourcePath(); }
     void setDecoder(Decoder decoder){ LockGuard lk(this); decoder_=decoder; }
     void attachLock(LockFn lockFn, LockFn unlockFn, void* ctx) noexcept {
         lockFn_ = lockFn; unlockFn_ = unlockFn; lockCtx_ = ctx;
