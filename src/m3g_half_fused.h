@@ -899,6 +899,78 @@ static bool run_half_mip_pot_general(
                         }
                         k = k_end;
                     }
+                } else if (neon_raster_enabled && len >= 4 &&
+                           std::fabs(inv) > 1.0e-20f && std::fabs(inv + inv_step * 3.0f) > 1.0e-20f) {
+                    ++local_neon_chunks;
+                    alignas(16) float zbuf[4];
+                    zbuf[0] = z; zbuf[1] = zbuf[0] + z_step;
+                    zbuf[2] = zbuf[1] + z_step; zbuf[3] = zbuf[2] + z_step;
+                    const int16x4_t dv = vmovn_s32(vcvtq_s32_f32(vld1q_f32(zbuf)));
+                    const int16x4_t cur_dep = vld1_s16(row_dep + k);
+                    const uint16x4_t pass = vcge_s16(cur_dep, dv);
+                    const uint32x2_t p32 = vreinterpret_u32_u16(pass);
+                    const uint32_t any = vget_lane_u32(p32, 0) | vget_lane_u32(p32, 1);
+                    if (any == 0u) {
+                        local_dr += 4u;
+                        local_fast_zrej += 4u;
+                        if (has_colors) for (int c = 0; c < 4; ++c) colors[c] += 4u * step_c[c];
+                        for (int j = 0; j < 4; ++j) { u0s += u0ds; u0t += u0dt; }
+                        for (int j = 0; j < 3; ++j) { pw += pw_step; inv += inv_step; }
+                        z = zbuf[3];
+                    } else {
+                        if (has_depth_write) vst1_s16(row_dep + k, vbsl_s16(pass, dv, cur_dep));
+                        alignas(16) float sbuf[4], tbuf[4], ibuf[4];
+                        alignas(8) uint16_t pbuf[4];
+                        vst1_u16(pbuf, pass);
+                        sbuf[0] = u0s; tbuf[0] = u0t; ibuf[0] = inv;
+                        for (int j = 1; j < 4; ++j) {
+                            sbuf[j] = sbuf[j - 1] + u0ds;
+                            tbuf[j] = tbuf[j - 1] + u0dt;
+                            ibuf[j] = ibuf[j - 1] + inv_step;
+                            pw += pw_step;
+                        }
+                        u0s = sbuf[3] + u0ds; u0t = tbuf[3] + u0dt; inv = ibuf[3]; z = zbuf[3];
+                        alignas(16) int32_t fs0[4], ft0[4];
+                        alignas(16) uint32_t lod0[4];
+                        neon_quad_uv_lod(vld1q_f32(sbuf), vld1q_f32(tbuf), vld1q_f32(ibuf), fs0, ft0, lod0);
+                        for (int j = 0; j < 4; ++j) {
+                            if (pbuf[j]) {
+                                shade_and_store(row_pix, k + j, fs0[j], ft0[j], lod0[j], colors);
+                            } else {
+                                if (has_colors) for (int c = 0; c < 4; ++c) colors[c] += step_c[c];
+                                ++local_dr;
+                                ++local_fast_zrej;
+                            }
+                        }
+                    }
+                    k += 4;
+                    if (k < k_end) {
+                        z += z_step; pw += pw_step; inv += inv_step;
+                        for (;;) {
+                            const int32_t zi = int32_t(z);
+                            const int32_t depth = int32_t((uint32_t(zi) & 0xffffu) ^ 0x8000u) - 0x8000;
+                            if (int32_t(row_dep[k]) >= depth) {
+                                const float fs = u0s * inv, ft = u0t * inv;
+                                const float dx = (u0_sx - fs * b_wx) * inv, tx = (u0_tx - ft * b_wx) * inv;
+                                const float dy = (u0_sy - fs * b_wy) * inv, ty = (u0_ty - ft * b_wy) * inv;
+                                const float xx = dx * dx + tx * tx, yy = dy * dy + ty * ty;
+                                const float measure = xx > yy ? xx : yy;
+                                const uint32_t raw = uint32_t(f_bits(measure)) - 0x3f800000u;
+                                int lod = int((raw & ~uint32_t(sar_i32(int32_t(raw), 31))) >> 24);
+                                if (lod > max_lod) lod = max_lod;
+                                if (has_depth_write) row_dep[k] = int16_t(depth);
+                                shade_and_store(row_pix, k, int32_t(fs), int32_t(ft), uint32_t(lod), colors);
+                            } else {
+                                if (has_colors) for (int c = 0; c < 4; ++c) colors[c] += step_c[c];
+                                ++local_dr;
+                                ++local_fast_zrej;
+                            }
+                            u0s += u0ds; u0t += u0dt;
+                            ++k;
+                            if (k >= k_end) break;
+                            z += z_step; pw += pw_step; inv += inv_step;
+                        }
+                    }
                 } else
 #endif
                 {

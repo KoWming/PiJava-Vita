@@ -86,6 +86,7 @@ constexpr uint32_t SCE_CTRL_RIGHT=1u<<9,SCE_CTRL_TRIANGLE=1u<<10,SCE_CTRL_START=
 struct MenuSettings {
     int bezel=4; // 手柄米白 (user screenshot skin)
     int scale=0;
+    int rotation=0;
 };
 MenuSettings g_menu_settings;
 MidletState g_midlet_state=MidletState::Active;

@@ -8,6 +8,7 @@
 #define J2ME_ISP_DECL_LAUNCHED_PATH static std::string g_launched_path;
 #endif
 #include "instant_state_file.h"
+#include "api_state_envelope.h"
 
 // Instant state. Host bezel, FPS and speed stay outside this file and keep working after restore.
 struct SavValue { int32_t i = 0, ref = 0; int64_t l = 0; uint8_t is_long = 0; };
@@ -38,6 +39,15 @@ struct SavObj {
 };
 struct SavClass { std::string name, instance_schema, static_schema; int init_state = 0, init_error = 0, init_owner = -1; std::vector<SavValue> statics; };
 struct SavMonitor { int ref = 0, owner = -1, depth = 0; std::vector<int> waiters; };
+// Persist lifecycle ownership, not an L3/HOME overlay or the audio sink's
+// temporary suspension. Existing payloads have neither field and load running.
+enum class SavPauseOwner : uint8_t { Running = 0, Application = 1, Host = 2 };
+struct SavLifecycle {
+    SavPauseOwner owner = SavPauseOwner::Running;
+    bool resume_requested = false;
+    bool valid() const { return uint8_t(owner) <= uint8_t(SavPauseOwner::Host); }
+    bool paused() const { return owner != SavPauseOwner::Running; }
+};
 struct SavState {
     int version = 5;  // J2S5 (P2.1-c4): deterministic raw bytes; J2S1..J2S4 are rejected
     int64_t game_millis = 0;
@@ -61,6 +71,7 @@ struct SavState {
     std::vector<uint8_t> fb;
     std::vector<int> serial;
     std::vector<j2me_audio::Engine::SavedPlayer> audio;
+    SavLifecycle lifecycle;
 };
 
 static SavValue sav_value(const Value& v) { return {v.i, v.ref, v.l, uint8_t(v.is_long ? 1 : 0)}; }
@@ -225,13 +236,94 @@ static Value sav_array_value(const uint8_t* bytes, const std::string& desc, size
     return Value::of_i(int32_t(bits)); // ArrayStorage.set handles Java narrowing.
 }
 
+// PLC1 precedes the audio count only when non-default lifecycle data is
+// needed. The tag is outside the valid count range, so older readers reject
+// these snapshots rather than running a paused MIDlet.
+constexpr uint32_t kSavLifecycleTag = 0x31434c50u;
+static void write_audio_header(BinW& w, const SavLifecycle& lifecycle, uint32_t count) {
+    if (lifecycle.paused() || lifecycle.resume_requested) {
+        w.u32(kSavLifecycleTag);
+        w.u8(uint8_t(lifecycle.owner));
+        w.u8(lifecycle.resume_requested ? 1 : 0);
+        w.u8(0); w.u8(0);
+    }
+    w.u32(count);
+}
+static bool read_audio_header(BinR& r, SavLifecycle& lifecycle, uint32_t& count) {
+    lifecycle = {};
+    count = r.u32();
+    if (count == kSavLifecycleTag) {
+        lifecycle.owner = SavPauseOwner(r.u8());
+        const uint8_t resume = r.u8();
+        if (!lifecycle.valid() || resume > 1 || (!lifecycle.paused() && !resume) ||
+            r.u8() != 0 || r.u8() != 0) return false;
+        lifecycle.resume_requested = resume != 0;
+        count = r.u32();
+    }
+    return r.ok && count <= 64;
+}
+static bool capture_lifecycle(SavLifecycle& out) {
+    if (VMS_EXEC(g_notify_destroyed) || VMS_EXEC(g_midlet_state) == MidletState::Destroyed) {
+        log_line("SAVE deferred reason=unsettled_lifecycle");
+        return false;
+    }
+    out = {};
+    if (VMS_EXEC(g_midlet_state) == MidletState::Paused) {
+        const bool host = VMS_PLAT(g_host_paused) && !VMS_PLAT(g_host_frozen236);
+        out.owner = host ? SavPauseOwner::Host : SavPauseOwner::Application;
+    } else if (VMS_EXEC(g_notify_paused)) {
+        out.owner = SavPauseOwner::Application;
+    }
+    out.resume_requested = VMS_EXEC(g_midlet_resume);
+    return true;
+}
+// Remove inert terminated worker nodes without continuations so GC-reused
+// Thread slots cannot fail savestate preflight or linger across restores.
+static bool sav_compact_finished_threads(SavState& s) {
+    std::vector<int> ids(s.threads.size() + 1, -1);
+    ids[0] = 0;
+    size_t kept = 0, removed = 0;
+    auto reject = [](const char* why) { log_line(std::string("SAVE invalid state: ") + why); return false; };
+    for (size_t i = 0; i < s.threads.size(); ++i) {
+        const auto& t = s.threads[i];
+        if (t.state != int(ThreadState::Terminated)) { ids[i + 1] = int(++kept); continue; }
+        if (!t.begun || !t.frames.empty() || t.monitor || t.join_target || t.restore_depth < 0 ||
+            t.reacquire || t.interrupt_exception || t.has_wake || t.init_wait != -1 || !t.init_wait_class.empty() ||
+            t.ref <= 0 || size_t(t.ref) >= s.heap.size() || t.unhandled < 0 || size_t(t.unhandled) >= s.heap.size())
+            return reject("terminated worker has continuation, ownership, or invalid identity");
+        ++removed;
+    }
+    if (!removed) return true;
+    auto retained = [&](int id, bool optional) { return (optional && id == -1) || (id >= 0 && size_t(id) < ids.size() && ids[size_t(id)] >= 0); };
+    for (const auto& c : s.classes) if (!retained(c.init_owner, true)) return reject("terminated or invalid class initialization owner");
+    for (const auto& m : s.monitors) {
+        if (!retained(m.owner, true)) return reject("terminated or invalid monitor owner");
+        for (int id : m.waiters) if (!retained(id, false)) return reject("terminated or invalid monitor waiter");
+    }
+    for (auto& c : s.classes) if (c.init_owner >= 0) c.init_owner = ids[size_t(c.init_owner)];
+    for (auto& m : s.monitors) {
+        if (m.owner >= 0) m.owner = ids[size_t(m.owner)];
+        for (int& id : m.waiters) id = ids[size_t(id)];
+    }
+    std::vector<SavThread> threads;
+    threads.reserve(kept);
+    for (auto& t : s.threads) if (t.state != int(ThreadState::Terminated)) threads.push_back(std::move(t));
+    s.threads.swap(threads);
+    log_line("SAVE threads compacted=" + std::to_string(removed) + " kept=" + std::to_string(kept) + " reason=finished_without_continuation");
+    return true;
+}
+
 static bool capture_state(SavState& s, const std::string& jar) {
+    for (const auto& t : VMS_EXEC(g_threads)) if (t.state == ThreadState::Terminated && t.executing) {
+        log_line("SAVE invalid state: terminated worker is still executing"); return false;
+    }
     if(VMS_RS(g_current)>0&&size_t(VMS_RS(g_current))<VMS_HEAP(g_heap).size()) {
         ScreenMeta m=screen_meta(VMS_HEAP(g_heap)[VMS_RS(g_current)].text);
         if(m.w!=VMS_RS(g_screen_w)||m.h!=VMS_RS(g_screen_h))m.notified=false;
         m.w=VMS_RS(g_screen_w);m.h=VMS_RS(g_screen_h);screen_meta_set(VMS_RS(g_current),m);
     }
     s = SavState{};
+    if (!capture_lifecycle(s.lifecycle)) return false;
     s.jar = jar;
     speed_sync_clock();
     s.game_millis = speed_period_us() || VMS_EXEC(g_game_clock_inherited)?VMS_EXEC(g_game_clock).value_us(save_now_us())/1000:now_ms();
@@ -284,9 +376,10 @@ static bool capture_state(SavState& s, const std::string& jar) {
     s.rms = VMS_PLAT(g_rms_suite); s.fb = VMS_RS(g_fb);
     for (int r : VMS_EXEC(g_serial_calls)) s.serial.push_back(r);
     for (auto& player : VMS_PLAT(g_audio).capture()) if (!VMS_PLAT(g_tones).count(player.handle)) s.audio.push_back(std::move(player));
-    return true;
+    return sav_compact_finished_threads(s);
 }
 static bool encode_state(const SavState& s, std::string& out) {
+    if (!s.lifecycle.valid() || s.audio.size() > 64) return false;
     if(s.version>=4 && (s.game_millis<0 || s.game_millis>INT64_MAX/1000 || !std::isfinite(s.clock_scale) || s.clock_scale<1 || s.clock_scale>16))return false;
     BinW w;
     if(s.version!=5)return false;
@@ -321,7 +414,7 @@ static bool encode_state(const SavState& s, std::string& out) {
     w.u8(s.has_alert); w.i64(s.alert_deadline_delta); w.i64(s.alert_remaining);
     w.str(s.rms); w.raw(s.fb.data(), s.fb.size());
     w.u32(uint32_t(s.serial.size())); for (int r : s.serial) w.i32(r);
-    w.u32(uint32_t(s.audio.size()));
+    write_audio_header(w, s.lifecycle, uint32_t(s.audio.size()));
     for (auto& p : s.audio) {
         w.i32(p.handle); w.i32(p.state); w.i32(p.volume); w.i32(p.loops); w.i32(p.remaining);
         w.i64(int64_t(p.frame)); w.u8(p.midi ? 1 : 0); w.u32(p.pcmRate); w.i32(p.pcmChannels);
@@ -331,18 +424,18 @@ static bool encode_state(const SavState& s, std::string& out) {
     }
     out.swap(w.b); return true;
 }
-static bool decode_state(const std::string& bytes, SavState& s) {
-    if (bytes.size() < 4) return false;
-    if (bytes.compare(0, 4, "J2S5") != 0) {
+static bool decode_state_payload(const char* data, size_t size, SavState& s) {
+    if (!data || size < 4) return false;
+    if (std::memcmp(data, "J2S5", 4) != 0) {
         // C10: no compatibility with earlier formats. Old saves are refused cleanly (file kept, VM untouched).
-        if (bytes.compare(0, 3, "J2S") == 0 && bytes[3] >= '1' && bytes[3] <= '4')
-            log_line("SAVE rejected: savestate format " + bytes.substr(0, 4) + " is from an older build; this build reads J2S5 only");
+        if (std::memcmp(data, "J2S", 3) == 0 && data[3] >= '1' && data[3] <= '4')
+            log_line("SAVE rejected: savestate format " + std::string(data, 4) + " is from an older build; this build reads J2S5/J2S6 only");
         return false;
     }
     const int version = 5;
     const bool audio_block = version >= 2;
     s = SavState{}; s.version = version;
-    BinR r{reinterpret_cast<const uint8_t*>(bytes.data()) + 4, reinterpret_cast<const uint8_t*>(bytes.data()) + bytes.size()};
+    BinR r{reinterpret_cast<const uint8_t*>(data) + 4, reinterpret_cast<const uint8_t*>(data) + size};
     s.jar = r.str();
     if(version>=4) {s.game_millis=r.i64();s.clock_scale=double(r.i64())/1000000; if(s.game_millis<0 || s.game_millis>INT64_MAX/1000 || s.clock_scale<1 || s.clock_scale>16)r.ok=false;}
 #if defined(J2ME_HOST_VITA)
@@ -399,17 +492,18 @@ static bool decode_state(const std::string& bytes, SavState& s) {
     uint32_t nserial = r.count(2000000, 4);
     for (uint32_t i = 0; i < nserial && r.ok; ++i) s.serial.push_back(r.i32());
     if (audio_block) {
-        uint32_t naudio = r.u32();
-        if (naudio > 64) r.ok = false;
+        uint32_t naudio = 0;
+        if (!read_audio_header(r, s.lifecycle, naudio)) return false;
         for (uint32_t i = 0; i < naudio && r.ok; ++i) {
             j2me_audio::Engine::SavedPlayer p;
             p.handle = r.i32(); p.state = r.i32(); p.volume = r.i32(); p.loops = r.i32(); p.remaining = r.i32();
             p.frame = uint64_t(r.i64()); p.midi = r.u8() != 0; p.pcmRate = r.u32(); p.pcmChannels = r.i32();
-            auto pcm = r.raw();
-            if (pcm.size() % 2) r.ok = false;
-            else {
-                p.pcm.resize(pcm.size() / 2);
-                if (!p.pcm.empty()) std::memcpy(p.pcm.data(), pcm.data(), pcm.size());
+            const uint32_t pcm_bytes = r.u32();
+            if ((pcm_bytes & 1u) || !r.need(pcm_bytes)) return false;
+            p.pcm.resize(pcm_bytes / 2);
+            if (pcm_bytes) {
+                std::memcpy(p.pcm.data(), r.p, pcm_bytes);
+                r.p += pcm_bytes;
             }
             uint32_t ne = r.count(100000, 19);
             if (!r.ok) break;
@@ -422,7 +516,11 @@ static bool decode_state(const std::string& bytes, SavState& s) {
             s.audio.push_back(std::move(p));
         }
     }
-    return r.ok && r.p == r.e;
+    if (!r.ok || r.p != r.e) return false;
+    return sav_compact_finished_threads(s);
+}
+static bool decode_state(const std::string& bytes, SavState& s) {
+    return decode_state_payload(bytes.data(), bytes.size(), s);
 }
 // Legacy class IDs refer to the saved class sequence, never today's load order.
 static std::string sav_wait_name(const SavState& s, const SavThread& t) {
@@ -446,9 +544,9 @@ static int sav_owner(const SavState& s, const SavClass& c) {
 // while preparing classes, and the live class cache may belong to another JAR.
 // Swapping deques preserves the live Method pointers held by suspended frames.
 struct SavPreflightScope {
-    std::deque<Class> classes;
+    ClassStore classes;
     std::unordered_map<std::string, int> class_index;
-    std::deque<Obj> heap;
+    HeapStore heap;
     std::vector<int> free_list;
     int alloc_since = VMS_HEAP(g_alloc_since);
     SavPreflightScope() {
@@ -477,6 +575,7 @@ static bool validate_state(const SavState& s,bool use_saved_size=false) {
         if(!logical_screen::valid(m.w,m.h)||(!use_saved_size&&(m.w!=VMS_RS(g_screen_w)||m.h!=VMS_RS(g_screen_h)))||
            s.fb.size()!=size_t(m.w)*m.h*3)return reject("logical canvas size mismatch; use the saved game's .screen setting (legacy default 240x320)");
     }
+    if (!s.lifecycle.valid()) return reject("lifecycle");
     if(s.version>=4 && (s.game_millis<0 || s.game_millis>INT64_MAX/1000 || !std::isfinite(s.clock_scale) || s.clock_scale<1 || s.clock_scale>16))return reject("game clock");
     if (s.heap.empty() || !s.has_main || s.heap[0].is_array || !s.heap[0].cls.empty()) return reject("heap/main");
     std::unordered_set<int> free;
@@ -779,6 +878,11 @@ static bool apply_state(const SavState& s,bool use_saved_size=false) {
         if (!o.pixels.empty()) { o.image_layout_version = o.image_content_version = resver::tick(); ++resver::g_stats.image_layout; }
     }
     VMS_HEAP(g_free) = s.free_list;
+    for (int fr_slot : VMS_HEAP(g_free)) {
+        if (fr_slot > 0 && size_t(fr_slot) < VMS_HEAP(g_heap).size()) {
+            VMS_HEAP(g_heap)[size_t(fr_slot)].recycle_slot(false);
+        }
+    }
     VMS_HEAP(g_gc_last_live) = int(VMS_HEAP(g_heap).size() > VMS_HEAP(g_free).size() + 1u ? VMS_HEAP(g_heap).size() - VMS_HEAP(g_free).size() - 1u : 0u);
     // Class preparation can create temporary literal roots before replacing
     // the heap. New J2S5 snapshots restore the ordinary saved static array;
@@ -834,11 +938,24 @@ static bool apply_state(const SavState& s,bool use_saved_size=false) {
     VMS_HEAP(g_array_payload_live) = 0;
     for (auto& o : VMS_HEAP(g_heap)) if (o.is_array) VMS_HEAP(g_array_payload_live) += o.elems.payload_bytes();
     VMS_HEAP(g_array_payload_peak) = std::max(VMS_HEAP(g_array_payload_peak), VMS_HEAP(g_array_payload_live));
-    VMS_EXEC(g_midlet_state) = MidletState::Active; VMS_PLAT(g_host_paused) = false;
+    // Restore lifecycle only after validating the entire incoming snapshot.
+    // In particular, never carry a retiring VM's resume request into this one.
+    const bool paused = s.lifecycle.paused();
+    VMS_EXEC(g_midlet_state) = paused ? MidletState::Paused : MidletState::Active;
+    VMS_PLAT(g_host_paused) = s.lifecycle.owner == SavPauseOwner::Host;
+    VMS_EXEC(g_midlet_resume) = s.lifecycle.resume_requested;
+    if (paused && s.has_alert) {
+        VMS_RS(g_alert_remaining) = std::max<int64_t>(0, s.alert_deadline_delta);
+        VMS_RS(g_alert_deadline) = 0;
+    } else if (!paused && !s.has_alert && VMS_RS(g_alert_remaining) >= 0) {
+        VMS_RS(g_alert_deadline) = now > INT64_MAX - VMS_RS(g_alert_remaining) ? INT64_MAX : now + VMS_RS(g_alert_remaining);
+        VMS_RS(g_alert_remaining) = -1;
+    }
     VMS_PLAT(g_host_frozen236)=false;VMS_PLAT(g_host_freeze_started236)=0; VMS_EXEC(g_notify_destroyed) = VMS_EXEC(g_notify_paused) = false;
     // Preserve the game's epoch, but relearn its rate from the restored loop.
     // Earlier releases could save an unproven 8x rate that suppresses all waits.
     VMS_EXEC(g_game_clock).start(VMS_EXEC(g_save_clock).us,s.game_millis,1.0);
+    if (paused) VMS_EXEC(g_game_clock).pause(VMS_EXEC(g_save_clock).us, true);
     // P8.4 (P8-BUG-01): the current per-game speed (speed.cfg, already in g_speed_cap) wins; J2S5 carries no
     // speed value. game_millis is kept and the clock is re-aligned at scale 1 for the current rate.
     log_line("SPEEDRESTORE game_millis="+std::to_string(s.game_millis)+" saved_clock_scale="+std::to_string(s.clock_scale)+
@@ -851,9 +968,11 @@ static bool apply_state(const SavState& s,bool use_saved_size=false) {
     VMS_EXEC(g_running_thread) = nullptr; VMS_EXEC(g_active_stack) = nullptr; VMS_HEAP(g_root_stacks).clear(); native_roots_reset();
     update_thread_live();
     VMS_RS(g_repaint) = true; VMS_RS(g_fb_dirty) = true;
+    if (paused) audio_suspend(true);
     const int audio_restored = VMS_PLAT(g_audio).restore(s.audio);
+    if (paused) VMS_PLAT(g_audio).pause(true);
     restore_media_rates();
-    audio_suspend(false);
+    if (!paused) audio_suspend(false);
     log_line("SAVE audio players=" + std::to_string(s.audio.size()) + " restored=" + std::to_string(audio_restored) +
              " loaded=" + std::to_string(VMS_PLAT(g_audio).loadedPlayers()) + " started=" + std::to_string(VMS_PLAT(g_audio).activePlayers()));
 #ifdef J2ME_P2_ALLOCATION_PROBE_OBSERVER
@@ -869,6 +988,17 @@ J2ME_ISP_DECL_LAUNCHED_PATH
 // as before. Refusing would change what the user sees (no file, a failure note on the Y sheet), so it is held
 // until the user rules on it (see docs/P2.2-S5S7-SELFCHECK-CN.md).
 // (snapshot_freezable / SnapshotCheckStats live in src/p2s5_rootscope.inc so desktop builds report them too.)
+static const std::string& sav_active_api_id() {
+    static const std::string id = []() {
+        static constexpr const char kTag[] = "pijava-vita-api-r53-fit12-337";
+        return rms_jar_identity(reinterpret_cast<const uint8_t*>(kTag), sizeof(kTag) - 1);
+    }();
+    return id;
+}
+static const std::vector<std::string>& sav_known_api_ids() {
+    static const std::vector<std::string> ids = { sav_active_api_id() };
+    return ids;
+}
 static bool save_instant_state_impl(const std::string& jar) {
     if(r4::state.active){log_line("R4 save unsupported before I/O");return false;}
     j2me_rms_fast_cache::flush_all();
@@ -880,14 +1010,28 @@ static bool save_instant_state_impl(const std::string& jar) {
       else { ++g_snap_check.would_refuse; log_line("SAVE check freezable=0 reasons="+reasons+" would_refuse=1 action=saved_anyway(observe_only)"); } }
     SavState state;
     if (!capture_state(state, jar)) return false;
+    std::string raw_bytes;
+    if (!encode_state(state, raw_bytes)) return false;
     std::string bytes;
-    if (!encode_state(state, bytes)) return false;
+    const char* codec = "j2s5";
+    if (api_state_envelope::fingerprint(state.rms)) {
+        std::string env_err;
+        if (!api_state_envelope::encode_v2(sav_active_api_id(), state.rms, raw_bytes.data(), raw_bytes.size(), bytes, env_err)) {
+            log_line("SAVE envelope failed reason=" + env_err);
+            return false;
+        }
+        codec = (bytes.size() >= 8 && bytes[4] == '\2') ? "j2s6-v2" : "j2s6-v1";
+    } else {
+        bytes.swap(raw_bytes);
+    }
     const std::string state_root = j2me_paths::join("state");
     mkdir(j2me_paths::root, 0777);
     mkdir(state_root.c_str(), 0777);
     const std::string path = instant_state_path(jar);
     if (!instant_state_file::save(path, bytes)) return false;
-    log_line("SAVE instant bytes=" + std::to_string(bytes.size()) + " heap=" + std::to_string(state.heap.size()) +
+    log_line("SAVE instant codec=" + std::string(codec) + " bytes=" + std::to_string(bytes.size()) +
+             " raw=" + std::to_string(raw_bytes.empty() ? bytes.size() : raw_bytes.size()) +
+             " heap=" + std::to_string(state.heap.size()) +
              " threads=" + std::to_string(state.threads.size()) + " audio=" + std::to_string(state.audio.size()) +
              " path=" + path +
              " bezel=" + std::to_string(J2ME_ISP(g_menu_settings).bezel) +
@@ -938,18 +1082,25 @@ static bool restore_instant_state_impl(const std::string& jar, const std::string
     p7::pool().drain(); // P7.2: workers quiesced before J2S5 restore
     std::string bytes;
     if (!instant_state_file::load(instant_state_path(jar), bytes)) return false;
+    api_state_envelope::RecordView view;
+    std::unique_ptr<char[]> workspace;
+    std::string env_err;
+    if (!api_state_envelope::decode_view(bytes, sav_known_api_ids(), view, env_err, &workspace)) {
+        log_line("SAVE envelope rejected reason=" + env_err);
+        return false;
+    }
     SavState state;
-    if (!decode_state(bytes, state)) { log_line("SAVE decode failed"); return false; }
+    if (!decode_state_payload(view.payload, view.payload_size, state)) { log_line("SAVE decode failed"); return false; }
     // P8.6: the JAR is identified by its SHA256 (state.rms), not by its path. A JAR moved between
     // j2me/ and j2me/games/ keeps its hash, so the save loads and a SAVE jar_moved line is written.
-    // A different hash is still rejected, whatever the path. J2S5 format unchanged.
+    // A different hash is still rejected, whatever the path.
     std::string identity = expected_identity;
     if (identity.empty()) {
         std::vector<uint8_t> jar_bytes;
         if (!read_whole(jar, jar_bytes)) { log_line("SAVE jar identity unavailable"); return false; }
         identity = rms_jar_identity(jar_bytes.data(), jar_bytes.size());
     }
-    if (identity != state.rms) {
+    if (identity != state.rms || (!view.legacy && identity != view.jar)) {
         log_line(state.jar != jar ? "SAVE jar mismatch reason=sha256 path_differs=1" : "SAVE jar identity mismatch");
         return false;
     }
@@ -961,7 +1112,8 @@ static bool restore_instant_state_impl(const std::string& jar, const std::string
     if (!apply_state(state,true)) { log_line("SAVE apply failed"); return false; }
     log_line("CANVAS autosize_restore=disabled source=saved_snapshot");
     VMS_EXEC(g_farm_startup).start(identity,monotonic_ms());
-    if(VMS_EXEC(g_farm_startup).waiting()) {
+    if (state.lifecycle.paused()) VMS_EXEC(g_farm_startup).pause(monotonic_ms());
+    else if(VMS_EXEC(g_farm_startup).waiting()) {
         if(farm_startup_ready()) VMS_EXEC(g_farm_startup).update(monotonic_ms(),true);
         else if(startup_defer_visibility(VMS_RS(g_current))) VMS_EXEC(g_farm_startup).pending_show=VMS_RS(g_current);
     }

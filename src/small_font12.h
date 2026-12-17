@@ -23,7 +23,14 @@ inline const uint8_t* find(int cp) {
         if(std::fgetc(f)!=EOF||std::ferror(f))out.clear();std::fclose(f);return out;
     }();
     if(cp<0||cp>65535)return nullptr;
+    struct CacheSlot { int code = -1; const uint8_t* bits = nullptr; };
+    static CacheSlot cache[256];
+    CacheSlot& slot = cache[unsigned(cp) & 255u];
+    if (slot.code == cp) return slot.bits;
     const auto it=std::lower_bound(glyphs.begin(),glyphs.end(),cp,[](const Glyph& g,int code){return g.code<code;});
-    return it!=glyphs.end()&&it->code==cp?it->bits:nullptr;
+    const uint8_t* res = (it!=glyphs.end()&&it->code==cp)?it->bits:nullptr;
+    slot.code = cp;
+    slot.bits = res;
+    return res;
 }
 }

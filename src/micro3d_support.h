@@ -53,25 +53,64 @@ static ArrayStorage* micro3d_int_array(int array, size_t min_len) {
     return (obj.is_array && obj.array_desc == "[I" && obj.elems.size() >= min_len) ? &obj.elems : nullptr;
 }
 
-static bool micro3d_read_target(int graphics, int array) {
+static bool micro3d_read_target(int graphics, int array, int x = 0, int y = 0, int width = INT32_MAX, int height = INT32_MAX) {
     Micro3DTargetView target;
-    if (!micro3d_target_view(graphics, target)) return false;
+    if (width < 0 || height < 0 || !micro3d_target_view(graphics, target)) return false;
     const size_t count = size_t(target.width) * size_t(target.height);
     auto* dest = micro3d_int_array(array, count);
     if (!dest) return false;
+    const auto clip = raster_primitives::intersect(
+        {0, 0, target.width, target.height},
+        {x, y, int64_t(x) + width, int64_t(y) + height});
+    if (clip.left >= clip.right || clip.top >= clip.bottom) return true;
     const uint8_t* alpha = (target.alpha && !target.alpha->empty()) ? target.alpha->data() : nullptr;
+    const size_t rows = size_t(clip.bottom - clip.top);
+    const size_t columns = size_t(clip.right - clip.left);
     auto& policy = VMS_RS(m3g_primitive_fill);
-    if (policy.target_copy_allowed(r4::state.active, VMS_EXEC(g_execution_profile).enabled) &&
-        dest->import_m3g_rgb_prefix(target.pixels->data(), alpha, count)) {
-        return true;
+    if (policy.target_copy_allowed(r4::state.active, VMS_EXEC(g_execution_profile).enabled)) {
+#if defined(J2ME_P7_WORKER_H)
+        int32_t* raw_dst = dest->int_data();
+        if (raw_dst && !r4::state.active && p7::pool().enabled() &&
+            rows >= 24 && rows * columns >= 24576) {
+            const uint8_t* rgb_src = target.pixels->data();
+            const size_t tw = size_t(target.width);
+            const size_t top = size_t(clip.top), left = size_t(clip.left);
+            uint8_t* dst_bytes = reinterpret_cast<uint8_t*>(raw_dst);
+            p7::pool().parallel_3way([&](int band) {
+                const size_t r0 = (rows * size_t(band)) / 3u;
+                const size_t r1 = (rows * size_t(band + 1)) / 3u;
+                if (r0 >= r1) return;
+                size_t i = (top + r0) * tw + left;
+                if (columns == tw) {
+                    const size_t n = (r1 - r0) * tw;
+                    if (alpha) m3g_buffer::rgb_to_argb<true>(dst_bytes + 4 * i, rgb_src + 3 * i, alpha + i, n);
+                    else m3g_buffer::rgb_to_argb<false>(dst_bytes + 4 * i, rgb_src + 3 * i, nullptr, n);
+                } else {
+                    for (size_t rr = r0; rr < r1; ++rr, i += tw) {
+                        if (alpha) m3g_buffer::rgb_to_argb<true>(dst_bytes + 4 * i, rgb_src + 3 * i, alpha + i, columns);
+                        else m3g_buffer::rgb_to_argb<false>(dst_bytes + 4 * i, rgb_src + 3 * i, nullptr, columns);
+                    }
+                }
+            });
+            dest->publish_bulk_element_writes(rows * columns);
+            return true;
+        }
+#endif
+        if (dest->import_m3g_rgb_rect(target.pixels->data(), alpha, size_t(target.width), size_t(target.height),
+                                      size_t(clip.top), size_t(clip.left), rows, columns)) {
+            return true;
+        }
     }
-    for (size_t i = 0; i < count; ++i) {
-        const uint32_t a = alpha ? uint32_t(alpha[i]) : 255u;
-        const uint32_t pixel = (a << 24) |
-            (uint32_t((*target.pixels)[i * 3]) << 16) |
-            (uint32_t((*target.pixels)[i * 3 + 1]) << 8) |
-            uint32_t((*target.pixels)[i * 3 + 2]);
-        dest->set(i, Value::of_i(int_bits(pixel)));
+    for (int64_t yy = clip.top; yy < clip.bottom; ++yy) {
+        for (int64_t xx = clip.left; xx < clip.right; ++xx) {
+            const size_t i = size_t(yy) * size_t(target.width) + size_t(xx);
+            const uint32_t a = alpha ? uint32_t(alpha[i]) : 255u;
+            const uint32_t pixel = (a << 24) |
+                (uint32_t((*target.pixels)[i * 3]) << 16) |
+                (uint32_t((*target.pixels)[i * 3 + 1]) << 8) |
+                uint32_t((*target.pixels)[i * 3 + 2]);
+            dest->set(i, Value::of_i(int_bits(pixel)));
+        }
     }
     return true;
 }
@@ -96,9 +135,54 @@ static bool micro3d_write_target(int graphics, int array, int x, int y, int widt
     const size_t columns = size_t(clip.right - clip.left);
     auto& policy = VMS_RS(m3g_primitive_fill);
     if (!alpha &&
-        policy.target_copy_allowed(r4::state.active, VMS_EXEC(g_execution_profile).enabled) &&
-        src->export_m3g_rgb_prefix(pixels->data(), size_t(target.width), size_t(target.height),
-                                   size_t(clip.top), size_t(clip.left), rows, columns)) {
+        policy.target_copy_allowed(r4::state.active, VMS_EXEC(g_execution_profile).enabled)) {
+#if defined(J2ME_P7_WORKER_H)
+        const int32_t* raw_src = src->int_data();
+        if (raw_src && !r4::state.active && p7::pool().enabled() &&
+            rows >= 24 && rows * columns >= 24576) {
+            uint8_t* rgb_dst = pixels->data();
+            const uint8_t* src_bytes = reinterpret_cast<const uint8_t*>(raw_src);
+            const size_t tw = size_t(target.width);
+            const size_t top = size_t(clip.top), left = size_t(clip.left);
+            p7::pool().parallel_3way([&](int band) {
+                const size_t r0 = (rows * size_t(band)) / 3u;
+                const size_t r1 = (rows * size_t(band + 1)) / 3u;
+                if (r0 >= r1) return;
+                size_t i = (top + r0) * tw + left;
+                if (columns == tw) {
+                    m3g_buffer::argb_to_rgb(rgb_dst + 3 * i, src_bytes + 4 * i, (r1 - r0) * tw);
+                } else {
+                    for (size_t rr = r0; rr < r1; ++rr, i += tw)
+                        m3g_buffer::argb_to_rgb(rgb_dst + 3 * i, src_bytes + 4 * i, columns);
+                }
+            });
+            if (!target.target) VMS_RS(g_fb_dirty) = true;
+            return true;
+        }
+#endif
+        if (src->export_m3g_rgb_prefix(pixels->data(), size_t(target.width), size_t(target.height),
+                                       size_t(clip.top), size_t(clip.left), rows, columns)) {
+            if (!target.target) VMS_RS(g_fb_dirty) = true;
+            return true;
+        }
+    }
+    if (const int32_t* raw_src = src->int_data()) {
+        uint8_t* const px = pixels->data();
+        uint8_t* const al = alpha ? alpha->data() : nullptr;
+        const size_t tw = size_t(target.width);
+        for (int64_t yy = clip.top; yy < clip.bottom; ++yy) {
+            const size_t row_off = size_t(yy) * tw + size_t(clip.left);
+            const int32_t* srow = raw_src + row_off;
+            uint8_t* prow = px + row_off * 3u;
+            uint8_t* arow = al ? (al + row_off) : nullptr;
+            for (size_t c = 0; c < columns; ++c) {
+                const uint32_t pixel = uint32_t(srow[c]);
+                prow[c * 3u + 0u] = uint8_t(pixel >> 16);
+                prow[c * 3u + 1u] = uint8_t(pixel >> 8);
+                prow[c * 3u + 2u] = uint8_t(pixel);
+                if (arow) arow[c] = uint8_t(pixel >> 24);
+            }
+        }
         if (!target.target) VMS_RS(g_fb_dirty) = true;
         return true;
     }

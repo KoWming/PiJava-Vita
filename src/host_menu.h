@@ -38,8 +38,9 @@ struct Settings {
     int bezel = 4;
     bool show_fps = true;
     display_filter::Filter filter = display_filter::Filter::Original;
-    int order = 0;  // launcher list order: 0 default, 1 recent, 2 playtime, 3 name
-    int scale = 0;  // display scaling: 0 AspectFit (default), 1 Stretch, 2 IntegerCenter
+    int order = 0;     // launcher list order: 0 default, 1 recent, 2 playtime, 3 name
+    int scale = 0;     // display scaling: 0 AspectFit (default), 1 Stretch, 2 IntegerCenter
+    int rotation = 0;  // screen rotation: 0=0°, 1=90° CW, 2=180°, 3=270° CW
 };
 
 inline constexpr int order_count = 4;
@@ -63,6 +64,17 @@ inline const char* scale_name(int scale) {
 }
 inline int next_scale(int scale) { return ((scale % scale_count) + scale_count + 1) % scale_count; }
 inline int prev_scale(int scale) { return ((scale % scale_count) + scale_count - 1) % scale_count; }
+inline constexpr int rotation_count = 4;
+inline const char* rotation_name(int rotation) {
+    switch (((rotation % rotation_count) + rotation_count) % rotation_count) {
+        case 1: return "顺时针 90°";
+        case 2: return "倒置 180°";
+        case 3: return "逆时针 270°";
+        default: return "不旋转 (0°)";
+    }
+}
+inline int next_rotation(int rotation) { return ((rotation % rotation_count) + rotation_count + 1) % rotation_count; }
+inline int prev_rotation(int rotation) { return ((rotation % rotation_count) + rotation_count - 1) % rotation_count; }
 inline constexpr int more_row_step(int items) { return items > 6 ? 50 : 58; }
 
 enum class Focus { Games = 0, Bezel = 1, Filter = 2, Speed = 3, Fps = 4, Order = 5 };

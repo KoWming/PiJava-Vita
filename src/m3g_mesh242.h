@@ -72,24 +72,73 @@ static bool skin_block(int p,int nr,int matrices,int ranges,int sb,int output,in
     }
     float sc=get(scale,0),bias[3]={get(scale,1),get(scale,2),get(scale,3)},bb[6];
     for(int i=0;i<6;++i)bb[i]=get(box,i);
-    float fp[128*3],fn[128*3];uint64_t weights=0;
-    for(int v=first;v<first+count;++v){
-        int off=v*c,dst=(v-first)*c;
-        float raw[3]={float(pos->get(off).i),float(pos->get(off+1).i),c>2?float(pos->get(off+2).i):0.0f};
-        float x=add(mul(raw[0],sc),bias[0]),y=add(mul(raw[1],sc),bias[1]),z=c>2?add(mul(raw[2],sc),bias[2]):0.0f;
-        float accum[3]={},an[3]={},on[3]={},ws=0;
-        if(norm)for(int j=0;j<3;++j)on[j]=float(norm->get(off+j).i);
-        // Reorder independent vertices, NEVER the accumulation order of bones.
-        for(size_t b=0;b<mm->size();++b){auto& bone=bones[b];if(v<bone.start||v>=bone.end)continue;auto* m=bone.m;float w=bone.w;
-            for(int j=0;j<3;++j){int r=j*4;accum[j]=add(accum[j],mul(add(dot(m[r],x,m[r+1],y,m[r+2],z),m[r+3]),w));
-                if(norm)an[j]=add(an[j],mul(dot(m[r],on[0],m[r+1],on[1],m[r+2],on[2]),w));}
-            ws=add(ws,w);++weights;
+    // Wave 3: bone-outer accumulation visits only [max(first, bone.start), min(first+count, bone.end))
+    // per bone, reducing O(count * numBones) to O(count * avg_bones_per_vertex) while preserving
+    // the exact bone accumulation order (bone 0 -> bone N-1) for every vertex.
+    float base_p[128 * 3], base_n[128 * 3];
+    float acc_p[128 * 3] = {}, acc_n[128 * 3] = {}, wsum[128] = {};
+    const int end_v = first + count;
+    for (int i = 0; i < count; ++i) {
+        const int off = (first + i) * c;
+        const float r0 = float(pos->get(off).i), r1 = float(pos->get(off + 1).i);
+        const float r2 = c > 2 ? float(pos->get(off + 2).i) : 0.0f;
+        base_p[i * 3 + 0] = add(mul(r0, sc), bias[0]);
+        base_p[i * 3 + 1] = add(mul(r1, sc), bias[1]);
+        base_p[i * 3 + 2] = c > 2 ? add(mul(r2, sc), bias[2]) : 0.0f;
+        if (norm) {
+            base_n[i * 3 + 0] = float(norm->get(off).i);
+            base_n[i * 3 + 1] = float(norm->get(off + 1).i);
+            base_n[i * 3 + 2] = float(norm->get(off + 2).i);
         }
-        float f[3]={x,y,z};if(ws>0.0001f){float iw=divf(1.0f,ws);for(int j=0;j<3;++j)f[j]=mul(accum[j],iw);}
-        for(int j=0;j<c;++j){fp[dst+j]=f[j];bb[2*j]=bb[2*j]<f[j]?bb[2*j]:f[j];bb[2*j+1]=bb[2*j+1]>f[j]?bb[2*j+1]:f[j];}
-        if(norm){float len=dot(an[0],an[0],an[1],an[1],an[2],an[2]);
-            float original=dot(on[0],on[0],on[1],on[1],on[2],on[2]);
-            for(int j=0;j<3;++j)fn[dst+j]=(ws>0.0001f&&len>0.0001f)?mul(mul(an[j],invsqrt(len)),mul(original,invsqrt(original))):on[j];}
+    }
+    uint64_t weights = 0;
+    for (size_t b = 0; b < mm->size(); ++b) {
+        const auto& bone = bones[b];
+        const int lo = bone.start > first ? bone.start : first;
+        const int hi = bone.end < end_v ? bone.end : end_v;
+        if (lo >= hi) continue;
+        const float* m = bone.m;
+        const float w = bone.w;
+        weights += uint64_t(hi - lo);
+        for (int v = lo; v < hi; ++v) {
+            const int i = v - first;
+            const float x = base_p[i * 3 + 0], y = base_p[i * 3 + 1], z = base_p[i * 3 + 2];
+            for (int j = 0; j < 3; ++j) {
+                const int r = j * 4;
+                acc_p[i * 3 + j] = add(acc_p[i * 3 + j], mul(add(dot(m[r], x, m[r + 1], y, m[r + 2], z), m[r + 3]), w));
+            }
+            if (norm) {
+                const float nx = base_n[i * 3 + 0], ny = base_n[i * 3 + 1], nz = base_n[i * 3 + 2];
+                for (int j = 0; j < 3; ++j) {
+                    const int r = j * 4;
+                    acc_n[i * 3 + j] = add(acc_n[i * 3 + j], mul(dot(m[r], nx, m[r + 1], ny, m[r + 2], nz), w));
+                }
+            }
+            wsum[i] = add(wsum[i], w);
+        }
+    }
+    float fp[128 * 3], fn[128 * 3];
+    for (int i = 0; i < count; ++i) {
+        const int dst = i * c;
+        const float ws = wsum[i];
+        float f[3] = {base_p[i * 3 + 0], base_p[i * 3 + 1], base_p[i * 3 + 2]};
+        if (ws > 0.0001f) {
+            const float iw = divf(1.0f, ws);
+            for (int j = 0; j < 3; ++j) f[j] = mul(acc_p[i * 3 + j], iw);
+        }
+        for (int j = 0; j < c; ++j) {
+            fp[dst + j] = f[j];
+            bb[2 * j] = bb[2 * j] < f[j] ? bb[2 * j] : f[j];
+            bb[2 * j + 1] = bb[2 * j + 1] > f[j] ? bb[2 * j + 1] : f[j];
+        }
+        if (norm) {
+            const float* an = &acc_n[i * 3];
+            const float* on = &base_n[i * 3];
+            const float len = dot(an[0], an[0], an[1], an[1], an[2], an[2]);
+            const float original = dot(on[0], on[0], on[1], on[1], on[2], on[2]);
+            for (int j = 0; j < 3; ++j)
+                fn[dst + j] = (ws > 0.0001f && len > 0.0001f) ? mul(mul(an[j], invsqrt(len)), mul(original, invsqrt(original))) : on[j];
+        }
     }
     for(int i=0;i<count*c;++i)if(!std::isfinite(fp[i])||(norm&&!std::isfinite(fn[i])))return fail();
     for(int i=0;i<count*c;++i){put(out,first*c+i,fp[i]);if(norm)put(outn,first*c+i,fn[i]);}
@@ -164,10 +213,22 @@ if(!inverse_core(m,tmp)){++stats.transform_declines;return false;}
  VMS_RS_NSREF(vms_ref_composite_calls, composite_calls, uint64_t) VMS_RS_NSREF(vms_ref_transform_to_calls, transform_to_calls, uint64_t) VMS_RS_NSREF(vms_ref_transform_to_nodes, transform_to_nodes, uint64_t)
 static void identity_core(float out[16]){for(int i=0;i<16;++i)out[i]=i%5==0?1.0f:0.0f;}
 static void multiply_core(const float l[16],const float r[16],float dst[16]){
-    // Exactly the same expression as the existing m3g_multiply native island.
+    // Exactly the same expression and left-to-right binary32 summation order as m3g_multiply.
+#if defined(__ARM_NEON)
+    const float32x4_t r0=vld1q_f32(r), r1=vld1q_f32(r+4), r2=vld1q_f32(r+8), r3=vld1q_f32(r+12);
+    float out[16];
+    for(int row=0;row<16;row+=4){
+        float32x4_t acc=vaddq_f32(vmulq_n_f32(r0,l[row]),vmulq_n_f32(r1,l[row+1]));
+        acc=vaddq_f32(acc,vmulq_n_f32(r2,l[row+2]));
+        acc=vaddq_f32(acc,vmulq_n_f32(r3,l[row+3]));
+        vst1q_f32(out+row,acc);
+    }
+    for(int i=0;i<16;++i)dst[i]=out[i];
+#else
     float out[16];for(int row=0;row<16;row+=4)for(int col=0;col<4;++col)
         out[row+col]=l[row]*r[col]+l[row+1]*r[col+4]+l[row+2]*r[col+8]+l[row+3]*r[col+12];
     for(int i=0;i<16;++i)dst[i]=out[i];
+#endif
 }
 static bool composite_core(int object,float result[16],ArrayStorage* forbidden=nullptr){
     if(!standard_transformable(object))return false;

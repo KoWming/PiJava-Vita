@@ -51,6 +51,11 @@ static vita_realtime::DiagnosticBudget g_vita_diagnostic_budget;
 #include "suite_identity.h"
 #include "deterministic_test.h"
 #include "rms_catalog.h"
+#include "archive_crc32.h"
+#include "private_int_scratch.h"
+#include "runtime/type_relation.h"
+#include "runtime/string_positions.h"
+#include "arraycopy_covariance.h"
 #include "farm_startup.h"
 #include "audio_engine.h"
 #include "audio_ffmpeg236.h"
@@ -269,8 +274,12 @@ static bool g_die_catch = false;
 
 #include "runtime/value.h"
 #include "array_storage.h"
+#include "paged_store.h"
 
 #include "runtime/object_model.inc"
+
+using ClassStore = PagedStore<Class, 6>;
+using HeapStore = PagedStore<Obj, 8>;
 
 struct Clip { int x = 0, y = 0, w = 10000, h = 10000; bool on = false; };
 struct DrawAcc {
@@ -280,8 +289,8 @@ struct DrawAcc {
     std::string textblob, sample;
 };
 
- VMS_CL_ACCESSOR(g_classes, std::deque<Class>)
- VMS_HEAP_ACCESSOR(g_heap, std::deque<Obj>)
+ VMS_CL_ACCESSOR(g_classes, ClassStore)
+ VMS_HEAP_ACCESSOR(g_heap, HeapStore)
 static inline void obj_mark_aux(int ref, uint8_t flag) {
     if (ref > 0 && size_t(ref) < VMS_HEAP(g_heap).size())
         VMS_HEAP(g_heap)[size_t(ref)].aux_flags |= flag;
@@ -456,6 +465,8 @@ static void log_open(const char* path,bool truncate){
 #if defined(J2ME_HOST_VITA)
     g_vita_realtime.configure(j2me_paths::root_entry_stat("realtime-reference.enable")==0,
         j2me_paths::root_entry_stat("vita-diagnostics.enable")==0);
+    // Avoid 450-1400 KiB per-frame full-FB memcmp+memcpy thrashing Cortex-A9 L2 cache in light mode.
+    VMS_RS(g_frame_metrics).content_enabled=g_vita_realtime.full;
     if(g_vita_realtime.full)VMS_EXEC(g_timing_on)=true; // R104: full diagnostics imply window clocks
 #endif
     if(VMS_PLAT(g_log).is_open())VMS_PLAT(g_log).close();
@@ -723,14 +734,30 @@ static const uint8_t* find_cjk(int cp) {
             }
         }
     }
-    int lo = 0, hi = (int)VMS_RS(g_cjk).size() - 1;
+    const auto& cjk_vec = VMS_RS(g_cjk);
+    if (cjk_vec.empty() || cp < 0 || cp > 65535) return nullptr;
+    struct CjkCacheSlot { int code = -1; const uint8_t* bits = nullptr; };
+    static CjkCacheSlot s_cache[256];
+    static const CjkGlyph* s_owner = nullptr;
+    static size_t s_count = 0;
+    if (s_owner != cjk_vec.data() || s_count != cjk_vec.size()) {
+        for (auto& sl : s_cache) { sl.code = -1; sl.bits = nullptr; }
+        s_owner = cjk_vec.data();
+        s_count = cjk_vec.size();
+    }
+    CjkCacheSlot& slot = s_cache[unsigned(cp) & 255u];
+    if (slot.code == cp) return slot.bits;
+    int lo = 0, hi = (int)cjk_vec.size() - 1;
+    const uint8_t* res = nullptr;
     while (lo <= hi) {
         int mid = (lo + hi) >> 1;
-        int c = VMS_RS(g_cjk)[mid].code;
-        if (c == cp) return VMS_RS(g_cjk)[mid].bits;
+        int c = cjk_vec[mid].code;
+        if (c == cp) { res = cjk_vec[mid].bits; break; }
         if (c < cp) lo = mid + 1; else hi = mid - 1;
     }
-    return nullptr;
+    slot.code = cp;
+    slot.bits = res;
+    return res;
 }
 
 static bool p2_probe_active();
@@ -744,11 +771,11 @@ static int alloc_slot() {
         int r = VMS_HEAP(g_free).back();
         VMS_HEAP(g_free).pop_back();
         if(p2_site::state.enabled) p2_site_reused(size_t(r));
-        VMS_HEAP(g_heap)[r].recycle_slot(false);
+        // Every slot placed onto g_free was already recycled by gc_collect() or savestate restore.
         if(p2_probe_active()) p2_alloc::state.reserve(true);
         return r;
     }
-    VMS_HEAP(g_heap).push_back(Obj{});
+    VMS_HEAP(g_heap).emplace_back();
     if(p2_probe_active()) p2_alloc::state.reserve(false);
     return (int)VMS_HEAP(g_heap).size() - 1;
 }
@@ -758,6 +785,11 @@ static int alloc_array(const std::string& descriptor, size_t length) {
     if (!o.elems.reset(descriptor, length)) die("invalid array descriptor or length");
     o.is_array = true;
     o.array_desc = descriptor;
+    o.elem_cls = -1;
+    if (descriptor.size() > 3 && descriptor[0] == '[' && descriptor[1] == 'L' && descriptor.back() == ';') {
+        auto it = VMS_CL(g_class_index).find(descriptor.substr(2, descriptor.size() - 3));
+        if (it != VMS_CL(g_class_index).end()) o.elem_cls = it->second;
+    }
     uint64_t bytes = o.elems.payload_bytes();
     VMS_HEAP(g_array_payload_live) += bytes;
     VMS_HEAP(g_array_payload_peak) = std::max(VMS_HEAP(g_array_payload_peak), VMS_HEAP(g_array_payload_live));
@@ -902,7 +934,18 @@ static int gbk_cp(unsigned a, unsigned b) {
 #include "self_exit_hint.h"
 static int make_string(const std::string& s) {
     std::string copy = s;
-    int cid = ensure_class("java/lang/String");
+    static uint64_t cached_epoch = UINT64_MAX;
+    static int cached_cid = -1;
+    int cid = -1;
+    if (cached_epoch == resver::g_epoch && cached_cid >= 0 &&
+        size_t(cached_cid) < VMS_CL(g_classes).size() &&
+        VMS_CL(g_classes)[size_t(cached_cid)].name == "java/lang/String") {
+        cid = cached_cid;
+    } else {
+        cid = ensure_class("java/lang/String");
+        cached_epoch = resver::g_epoch;
+        cached_cid = cid;
+    }
     int ref = alloc_obj(cid);
     VMS_HEAP(g_heap)[ref].text = std::move(copy);
     if(p2_probe_active()) p2_alloc::state.string_finish(VMS_HEAP(g_heap)[ref].text.size());
@@ -972,13 +1015,8 @@ static void throw_new(const std::string& cls, const std::string& msg) {
     capture_exception_trace(ref);
     throw_ref(ref);
 }
-static bool class_assignable(int actual, int wanted, int depth = 0) {
-    if (actual == wanted) return true;
-    if (depth >= 64 || actual < 0 || size_t(actual) >= VMS_CL(g_classes).size()) return false;
-    const auto& c = VMS_CL(g_classes)[actual];
-    if (c.super_id >= 0 && class_assignable(c.super_id, wanted, depth + 1)) return true;
-    for (int i : c.interfaces) if (class_assignable(i, wanted, depth + 1)) return true;
-    return false;
+static bool class_assignable(int actual, int wanted) {
+    return vm_type::assignable(VMS_CL(g_classes), actual, wanted);
 }
 static std::string component_type(const std::string& desc) {
     if (desc.empty()) return {};
@@ -1121,8 +1159,19 @@ static bool mutable_argb_target236(int target) {
     if(image.cls<0||size_t(image.cls)>=VMS_CL(g_classes).size()||image.width<=0||image.height<=0)return false;
     const uint64_t count=uint64_t(image.width)*uint64_t(image.height);
     if(count>image.alpha.size()||count>image.pixels.size()/3)return false;
-    Field* flag=find_field(image.cls,"mutable","Z");
-    return flag&&flag->slot>=0&&size_t(flag->slot)<image.fields.size()&&image.fields[flag->slot].i!=0;
+    static uint64_t s_epoch = 0;
+    static int s_cls = -1, s_slot = -1;
+    int slot = -1;
+    if (s_epoch == resver::g_epoch && s_cls == image.cls) {
+        slot = s_slot;
+    } else {
+        Field* flag=find_field(image.cls,"mutable","Z");
+        slot = (flag && !flag->is_static && flag->slot >= 0) ? flag->slot : -1;
+        s_epoch = resver::g_epoch;
+        s_cls = image.cls;
+        s_slot = slot;
+    }
+    return slot>=0&&size_t(slot)<image.fields.size()&&image.fields[slot].i!=0;
 }
 static raster_primitives::Surface gfx_surface(int gfx,int target,std::vector<uint8_t>& pixels,int w,int h) {
     return {pixels,w,h,gfx_bounds(gfx,w,h),mutable_argb_target236(target)?&VMS_HEAP(g_heap)[target].alpha:nullptr,gfx_opacity(gfx)};
@@ -1135,6 +1184,50 @@ static void fill_rect(int gfx, int target, int64_t x, int64_t y, int w, int h, i
     if(b.left>=b.right||b.top>=b.bottom) return;
     auto surface=gfx_surface(gfx,target,*px,tw,th);
     if(surface.opacity!=255||surface.alpha) {
+        if(!surface.alpha) {
+            const unsigned sa = surface.opacity;
+            if(!sa) return;
+            const unsigned inv = 255u - sa;
+            const unsigned sr = (uint32_t(rgb) >> 16) & 255u;
+            const unsigned sg = (uint32_t(rgb) >> 8) & 255u;
+            const unsigned sb = uint32_t(rgb) & 255u;
+            const unsigned sra = sr * sa + 127u, sga = sg * sa + 127u, sba = sb * sa + 127u;
+            const size_t cols = size_t(b.right - b.left);
+            const size_t stride = size_t(tw) * 3u;
+            uint8_t* row_base = px->data() + (size_t(b.top) * size_t(tw) + size_t(b.left)) * 3u;
+#if defined(__ARM_NEON)
+            const uint8x8_t v_inv = vdup_n_u8(uint8_t(inv));
+            const uint16x8_t v_sr = vdupq_n_u16(uint16_t(sra));
+            const uint16x8_t v_sg = vdupq_n_u16(uint16_t(sga));
+            const uint16x8_t v_sb = vdupq_n_u16(uint16_t(sba));
+            const uint16x8_t v_one = vdupq_n_u16(1);
+#endif
+            for(int64_t yy=b.top; yy<b.bottom; ++yy, row_base += stride) {
+                uint8_t* p = row_base;
+                size_t c = 0;
+#if defined(__ARM_NEON)
+                for(; c + 8 <= cols; c += 8, p += 24) {
+                    uint8x8x3_t dv = vld3_u8(p);
+                    uint16x8_t t0 = vmlal_u8(v_sr, dv.val[0], v_inv);
+                    uint16x8_t t1 = vmlal_u8(v_sg, dv.val[1], v_inv);
+                    uint16x8_t t2 = vmlal_u8(v_sb, dv.val[2], v_inv);
+                    dv.val[0] = vshrn_n_u16(vaddq_u16(vaddq_u16(t0, v_one), vshrq_n_u16(t0, 8)), 8);
+                    dv.val[1] = vshrn_n_u16(vaddq_u16(vaddq_u16(t1, v_one), vshrq_n_u16(t1, 8)), 8);
+                    dv.val[2] = vshrn_n_u16(vaddq_u16(vaddq_u16(t2, v_one), vshrq_n_u16(t2, 8)), 8);
+                    vst3_u8(p, dv);
+                }
+#endif
+                for(; c < cols; ++c, p += 3) {
+                    const unsigned t0 = sra + unsigned(p[0]) * inv;
+                    const unsigned t1 = sga + unsigned(p[1]) * inv;
+                    const unsigned t2 = sba + unsigned(p[2]) * inv;
+                    p[0] = uint8_t((t0 + 1u + (t0 >> 8)) >> 8);
+                    p[1] = uint8_t((t1 + 1u + (t1 >> 8)) >> 8);
+                    p[2] = uint8_t((t2 + 1u + (t2 >> 8)) >> 8);
+                }
+            }
+            return;
+        }
         for(int64_t yy=b.top;yy<b.bottom;++yy)for(int64_t xx=b.left;xx<b.right;++xx)surface.put(xx,yy,uint32_t(rgb));
         return;
     }
@@ -1193,47 +1286,101 @@ static void draw_string(int gfx, int target, int x, int y, int color, const std:
     auto surface=gfx_surface(gfx,target,*px,tw,th);
     const MidpFont font=midp_font(gfx,true);
     const int h=font.pixels();int64_t cx=x;size_t i=0;
+    const auto sb = surface.bounds();
+    if(sb.left >= sb.right || sb.top >= sb.bottom) return;
+    const bool fast_opaque = (surface.opacity == 255 && !surface.alpha);
+    const uint8_t cr = uint8_t((uint32_t(color) >> 16) & 255u);
+    const uint8_t cg = uint8_t((uint32_t(color) >> 8) & 255u);
+    const uint8_t cb = uint8_t(uint32_t(color) & 255u);
+    uint8_t* const px_data = px->data();
+    const size_t px_size = px->size();
     while(i<s.size()) {
         const int cp=utf8_next(s,i),cell=font.cell(cp),advance=font.advance(cp);
+        const int source_width=cp<128?8:16;
+        const int glyph_width=source_width*h/16,inset=(cell-glyph_width)/2;
+        const int max_shift=(font.style&2)?(h/4):0;
+        const int64_t gx_lo = cx + std::min(0, inset);
+        const int64_t gx_hi = cx + std::max(advance, inset + glyph_width + max_shift + ((font.style&1)?1:0));
+        if(gx_hi <= sb.left || gx_lo >= sb.right || int64_t(y) + h + 2 <= sb.top || int64_t(y) >= sb.bottom) {
+            cx += advance;
+            continue;
+        }
         const uint8_t* cjk=cp>=128?find_cjk(cp):nullptr;
         const uint8_t* native12=h==12?small_font12::find(cp):nullptr;
-        const int source_width=cp<128?8:16;
         const unsigned opacity=surface.opacity;
         auto bits_at=[&](int row) {
             return cp<128?(cp>=32&&cp<127?int(latin16[cp-32][row]):0):
                 cjk?((cjk[row*2]<<8)|cjk[row*2+1]):(row==0||row==15?0xffff:0x8001);
         };
-        const int glyph_width=source_width*h/16,inset=(cell-glyph_width)/2;
         // 0.2.108: the 16-row Latin source has its baseline on source row 12.
         // Plain 20px scaling put that row on display rows 15-16 (1px below the
         // 20px baseline row 15); sampling one row later ends it on row 15.
         // 12px uses its native bitmap and 16px is 1:1; both already match.
         const int latin_row_bias=(cp<128&&h==20)?1:0;
-        for(int row=0;row<h;++row) {
-            const int shift=(font.style&2)?(h-1-row)/4:0;
-            for(int col=0;col<glyph_width;++col) {
-                unsigned coverage=0;
-                if(native12) {
-                    if(((native12[row*2]<<8)|native12[row*2+1])&(0x8000>>col))coverage=255;
-                } else if(h<16) {
-                    // Integrate the source bitmap area instead of dropping
-                    // strokes when a 16px CJK glyph is reduced to 12px.
-                    const int x0=col*source_width,x1=x0+source_width,y0=row*16,y1=y0+16;
-                    int ink=0;
-                    for(int sy=y0/h;sy<=(y1-1)/h;++sy) {
-                        const int wy=std::min(y1,(sy+1)*h)-std::max(y0,sy*h),bits=bits_at(sy);
-                        for(int sx=x0/glyph_width;sx<=(x1-1)/glyph_width;++sx)
-                            if(bits&(0x8000>>sx))ink+=wy*(std::min(x1,(sx+1)*glyph_width)-std::max(x0,sx*glyph_width));
+        if(fast_opaque && (native12 || h >= 16)) {
+            const bool is_bold = (font.style & 1) != 0;
+            const bool is_italic = (font.style & 2) != 0;
+            const int row0 = int(std::max<int64_t>(0, sb.top - int64_t(y)));
+            const int row1 = int(std::min<int64_t>(h, sb.bottom - int64_t(y)));
+            for(int row=row0; row<row1; ++row) {
+                const int64_t py = int64_t(y) + row;
+                const int shift = is_italic ? (h - 1 - row) / 4 : 0;
+                const int bits = native12
+                    ? ((native12[row * 2] << 8) | native12[row * 2 + 1])
+                    : (((row + latin_row_bias) * 16 / h < 16) ? bits_at((row + latin_row_bias) * 16 / h) : 0);
+                if(!bits) continue;
+                uint8_t* const row_p = px_data + size_t(py) * size_t(tw) * 3u;
+                const int64_t xbase = cx + inset + shift;
+                for(int col=0; col<glyph_width; ++col) {
+                    const int sbit = native12 ? col : (col * source_width / glyph_width);
+                    if(!(bits & (0x8000 >> sbit))) continue;
+                    const int64_t px0 = xbase + col;
+                    if(px0 >= sb.left && px0 < sb.right) {
+                        const size_t off = size_t(px0) * 3u;
+                        if(size_t(py) * size_t(tw) * 3u + off + 2u < px_size) {
+                            row_p[off] = cr; row_p[off + 1] = cg; row_p[off + 2] = cb;
+                        }
                     }
-                    coverage=unsigned((ink*255+source_width*8)/(source_width*16));
-                } else if((row+latin_row_bias)*16/h<16&&(bits_at((row+latin_row_bias)*16/h)&(0x8000>>(col*source_width/glyph_width))))coverage=255;
-                if(!coverage)continue;
-                surface.opacity=(opacity*coverage+127)/255;
-                surface.put(cx+inset+col+shift,int64_t(y)+row,uint32_t(color));
-                if(font.style&1)surface.put(cx+inset+col+shift+1,int64_t(y)+row,uint32_t(color));
+                    if(is_bold) {
+                        const int64_t px1 = px0 + 1;
+                        if(px1 >= sb.left && px1 < sb.right) {
+                            const size_t off = size_t(px1) * 3u;
+                            if(size_t(py) * size_t(tw) * 3u + off + 2u < px_size) {
+                                row_p[off] = cr; row_p[off + 1] = cg; row_p[off + 2] = cb;
+                            }
+                        }
+                    }
+                }
             }
+        } else {
+            for(int row=0;row<h;++row) {
+                const int64_t py = int64_t(y) + row;
+                if(py < sb.top || py >= sb.bottom) continue;
+                const int shift=(font.style&2)?(h-1-row)/4:0;
+                for(int col=0;col<glyph_width;++col) {
+                    unsigned coverage=0;
+                    if(native12) {
+                        if(((native12[row*2]<<8)|native12[row*2+1])&(0x8000>>col))coverage=255;
+                    } else if(h<16) {
+                        // Integrate the source bitmap area instead of dropping
+                        // strokes when a 16px CJK glyph is reduced to 12px.
+                        const int x0=col*source_width,x1=x0+source_width,y0=row*16,y1=y0+16;
+                        int ink=0;
+                        for(int sy=y0/h;sy<=(y1-1)/h;++sy) {
+                            const int wy=std::min(y1,(sy+1)*h)-std::max(y0,sy*h),bits=bits_at(sy);
+                            for(int sx=x0/glyph_width;sx<=(x1-1)/glyph_width;++sx)
+                                if(bits&(0x8000>>sx))ink+=wy*(std::min(x1,(sx+1)*glyph_width)-std::max(x0,sx*glyph_width));
+                        }
+                        coverage=unsigned((ink*255+source_width*8)/(source_width*16));
+                    } else if((row+latin_row_bias)*16/h<16&&(bits_at((row+latin_row_bias)*16/h)&(0x8000>>(col*source_width/glyph_width))))coverage=255;
+                    if(!coverage)continue;
+                    surface.opacity=(opacity*coverage+127)/255;
+                    surface.put(cx+inset+col+shift,py,uint32_t(color));
+                    if(font.style&1)surface.put(cx+inset+col+shift+1,py,uint32_t(color));
+                }
+            }
+            surface.opacity=opacity;
         }
-        surface.opacity=opacity;
         // 0.2.108: underline uniformly 1px below the baseline row for every size.
         if(font.style&4)for(int col=0;col<advance;++col)surface.put(cx+col,int64_t(y)+font.baseline()+1,uint32_t(color));
         cx+=advance;
@@ -1379,10 +1526,7 @@ static void blit_argb(int gfx, int target, int tx, int ty, int array, int offset
                 if(first<0||n<=0||uint64_t(first)+uint64_t(n)>e.size()) continue;
                 const int32_t* row=ints+first;
                 uint8_t* out=dst->data()+(size_t(yy)*size_t(tw)+size_t(b.left))*3;
-                for(int i=0;i<n;++i,out+=3) {
-                    uint32_t c=uint32_t(row[i]);
-                    out[0]=uint8_t(c>>16);out[1]=uint8_t(c>>8);out[2]=uint8_t(c);
-                }
+                m3g_buffer::argb_to_rgb(out, reinterpret_cast<const uint8_t*>(row), size_t(n));
                 if(!written)sample=int(uint32_t(row[0])&0xffffff);
                 written+=n;
             }
@@ -1404,10 +1548,7 @@ static void blit_argb(int gfx, int target, int tx, int ty, int array, int offset
                             ++run;
                         }
                         uint8_t* out=dst->data()+(size_t(yy)*size_t(tw)+size_t(xx))*3;
-                        for(int64_t k=xx;k<run;++k,out+=3) {
-                            uint32_t c=uint32_t(ints[origin+k]);
-                            out[0]=uint8_t(c>>16);out[1]=uint8_t(c>>8);out[2]=uint8_t(c);
-                        }
+                        m3g_buffer::argb_to_rgb(out, reinterpret_cast<const uint8_t*>(ints + origin + xx), size_t(run - xx));
                         if(!written)sample=int(argb&0xffffff);
                         written+=int(run-xx);
                         xx=run;
@@ -1435,13 +1576,34 @@ static void read_argb(int target, int tx, int ty, int array, int offset, int sca
     if(array<=0||array>=(int)VMS_HEAP(g_heap).size()||w<=0||h<=0) return;
     int tw=0,th=0;auto* src=pixels_of(target,tw,th);if(!src)return;
     auto& e=VMS_HEAP(g_heap)[array].elems;
+    const int64_t sx0 = int64_t(x) + tx, sy0 = int64_t(y) + ty;
+    int32_t* raw_dst = e.int_data();
+    const bool has_alpha = (target > 0 && size_t(target) < VMS_HEAP(g_heap).size() &&
+                            !VMS_HEAP(g_heap)[target].alpha.empty());
+    if (raw_dst && offset >= 0 && scan >= 0 && sx0 >= 0 && sy0 >= 0 &&
+        sx0 + w <= tw && sy0 + h <= th &&
+        uint64_t(offset) + uint64_t(h - 1) * uint64_t(scan) + uint64_t(w) <= e.size() &&
+        (!has_alpha || size_t(tw) * size_t(th) <= VMS_HEAP(g_heap)[target].alpha.size()) &&
+        size_t(tw) * size_t(th) * 3u <= src->size()) {
+        const uint8_t* rgb_ptr = src->data();
+        const uint8_t* al_ptr = has_alpha ? VMS_HEAP(g_heap)[target].alpha.data() : nullptr;
+        uint8_t* dst_bytes = reinterpret_cast<uint8_t*>(raw_dst);
+        for (int yy = 0; yy < h; ++yy) {
+            const size_t src_px = size_t(sy0 + yy) * size_t(tw) + size_t(sx0);
+            const size_t dst_idx = size_t(offset) + size_t(yy) * size_t(scan);
+            if (al_ptr) m3g_buffer::rgb_to_argb<true>(dst_bytes + dst_idx * 4u, rgb_ptr + src_px * 3u, al_ptr + src_px, size_t(w));
+            else m3g_buffer::rgb_to_argb<false>(dst_bytes + dst_idx * 4u, rgb_ptr + src_px * 3u, nullptr, size_t(w));
+        }
+        e.publish_bulk_element_writes(size_t(w) * size_t(h));
+        return;
+    }
     for(int yy=0;yy<h;++yy)for(int xx=0;xx<w;++xx) {
         int64_t idx=int64_t(offset)+int64_t(yy)*scan+xx;
         if(idx<0||uint64_t(idx)>=e.size())continue;
-        int64_t sx=int64_t(x)+tx+xx,sy=int64_t(y)+ty+yy;
+        int64_t sx=sx0+xx,sy=sy0+yy;
         if(sx<0||sy<0||sx>=tw||sy>=th)continue;
         uint32_t pixel=uint32_t(get_px(*src,tw,th,int(sx),int(sy)));
-        if(target>0&&size_t(target)<VMS_HEAP(g_heap).size()&&size_t(sy)*tw+size_t(sx)<VMS_HEAP(g_heap)[target].alpha.size())pixel=(pixel&0xffffff)|(uint32_t(VMS_HEAP(g_heap)[target].alpha[size_t(sy)*tw+size_t(sx)])<<24);
+        if(has_alpha&&size_t(sy)*tw+size_t(sx)<VMS_HEAP(g_heap)[target].alpha.size())pixel=(pixel&0xffffff)|(uint32_t(VMS_HEAP(g_heap)[target].alpha[size_t(sy)*tw+size_t(sx)])<<24);
         int32_t value;std::memcpy(&value,&pixel,sizeof(value));
         e.set(size_t(idx),Value::of_i(value));
     }
@@ -1785,6 +1947,7 @@ static void report_p2_site_lifetime_row(size_t row,uint64_t cycle);
 #include "m3g_lighting242.h"
 #include "m3g_assembly242.h"
 #include "m3g_submesh242.h"
+#include "micro3d_native_intrinsics.h"
 #include "m3g_native_intrinsics.h"
 
 #if defined(J2ME_HOST_VITA)
@@ -1802,6 +1965,8 @@ static void report_m3g_a2_backup() {
 }
 #endif
 
+static ResourceKey resource_key_of(int ref);
+#include "runtime/media_events.inc"
 #include "runtime/midp_bridge.inc"
 
 static void place_args(std::vector<Value>& locals, const std::vector<Value>& a) {
@@ -1855,8 +2020,9 @@ static void gc_mark_phase(std::vector<char>& mark, std::vector<int>& work, bool 
         p7gc::g_adapt.observe(mode, ns, VMS_HEAP(g_heap).size()); p7gc::g_trace_ns[mode] += ns; ++p7gc::g_trace_n[mode]; };
     if (p7_adapt && p7_mode == 1) { // P7.4 trace on the workers; P7.5 only when the adaptive rule says it is faster
         const size_t slots = VMS_HEAP(g_heap).size();
-        const auto& heap = VMS_HEAP(g_heap); const auto& targets = VMS_RS(g_gfx_target); const auto& buffers = VMS_RS(g_offscreen);
-        auto children = [&heap, &targets, &buffers](int ref, auto& push) -> uint64_t { // same edges as the serial loop below
+        const auto& heap = VMS_HEAP(g_heap); const auto& classes = VMS_CL(g_classes);
+        const auto& targets = VMS_RS(g_gfx_target); const auto& buffers = VMS_RS(g_offscreen);
+        auto children = [&heap, &classes, &targets, &buffers](int ref, auto& push) -> uint64_t { // same edges as the serial loop below
             const Obj& o = heap[ref];
             if (o.aux_flags & (Obj::AuxGfxTarget | Obj::AuxOffscreen)) {
                 if (o.aux_flags & Obj::AuxGfxTarget) {
@@ -1866,7 +2032,24 @@ static void gc_mark_phase(std::vector<char>& mark, std::vector<int>& work, bool 
                     auto buffer = buffers.find(ref); if (buffer != buffers.end()) push(buffer->second);
                 }
             }
-            for (auto& v : o.fields) if (v.ref > 0) push(v.ref);
+            if (!o.fields.empty()) {
+                if (o.cls >= 0 && size_t(o.cls) < classes.size()) {
+                    const Class& oc = classes[size_t(o.cls)];
+                    if (oc.ref_mask_exact && o.fields.size() == size_t(oc.instance_fields)) {
+                        uint64_t mask = oc.ref_slot_mask;
+                        while (mask) {
+                            const unsigned bit = unsigned(__builtin_ctzll(mask));
+                            mask &= mask - 1u;
+                            const int child = o.fields[bit].ref;
+                            if (child > 0) push(child);
+                        }
+                    } else {
+                        for (const auto& v : o.fields) if (v.ref > 0) push(v.ref);
+                    }
+                } else {
+                    for (const auto& v : o.fields) if (v.ref > 0) push(v.ref);
+                }
+            }
             if (o.is_array && o.elems.references()) {
                 const size_t n = o.elems.size();
                 if (const int32_t* refs = o.elems.ref_data()) {
@@ -1878,16 +2061,18 @@ static void gc_mark_phase(std::vector<char>& mark, std::vector<int>& work, bool 
             }
             return 0;
         };
-        p7gc::Shared shared; shared.pool = work; char* m = mark.data();
-#ifdef J2ME_P7_WORKER_H
-        shared.n = p7::Pool::Workers + 1;
-#endif
-        uint64_t t[p7::Pool::Workers];
-        for (int w = 0; w < p7::Pool::Workers; ++w) t[w] = p7::pool().submit([&shared, m, slots, &children] { p7gc::trace_worker(shared, m, slots, children); }, w);
-#ifdef J2ME_P7_WORKER_H
-        p7gc::trace_worker(shared, m, slots, children);
-#endif
-        { P7_SCOPE(GcWait); for (int w = 0; w < p7::Pool::Workers; ++w) p7::pool().wait(t[w]); }
+        static std::vector<int> s_gc_local[3];
+        p7gc::Shared shared; shared.pool.swap(work); char* m = mark.data();
+        const bool pool_on = p7::pool().enabled();
+        shared.n = pool_on ? 3 : 1;
+        if (pool_on) {
+            p7::pool().parallel_3way([&shared, m, slots, &children](int band) {
+                p7gc::trace_worker(shared, m, slots, s_gc_local[band], children);
+            });
+        } else {
+            p7gc::trace_worker(shared, m, slots, s_gc_local[0], children);
+        }
+        shared.pool.swap(work); work.clear();
         VMS_HEAP(g_gc_array_refs_scanned) += shared.scanned.load();
         ++p7gc::g_parallel; p7_done(1);
         if (p7gc::g_verify) { // debug compare: serial mark of the same heap, slot by slot
@@ -1904,6 +2089,7 @@ static void gc_mark_phase(std::vector<char>& mark, std::vector<int>& work, bool 
     if (allow_parallel && p7gc::g_enabled) ++p7gc::g_serial_small;
     struct P7SerialDone { decltype(p7_done)& f; bool on; ~P7SerialDone() { if (on) f(0); } } p7_serial_done{p7_done, p7_adapt};
     auto& heap_ref = VMS_HEAP(g_heap);
+    const auto& classes_ref = VMS_CL(g_classes);
     for (size_t sp = 0; sp < work.size(); ++sp) {
         const int ref = work[sp];
         // Native associations are references owned by their Java object, not
@@ -1920,7 +2106,24 @@ static void gc_mark_phase(std::vector<char>& mark, std::vector<int>& work, bool 
                 if (buffer != VMS_RS(g_offscreen).end()) root(buffer->second);
             }
         }
-        for (auto& v : o.fields) root_val(v);
+        if (!o.fields.empty()) {
+            if (o.cls >= 0 && size_t(o.cls) < classes_ref.size()) {
+                const Class& oc = classes_ref[size_t(o.cls)];
+                if (oc.ref_mask_exact && o.fields.size() == size_t(oc.instance_fields)) {
+                    uint64_t mask = oc.ref_slot_mask;
+                    while (mask) {
+                        const unsigned bit = unsigned(__builtin_ctzll(mask));
+                        mask &= mask - 1u;
+                        const int child = o.fields[bit].ref;
+                        if (child > 0) root(child);
+                    }
+                } else {
+                    for (auto& v : o.fields) root_val(v);
+                }
+            } else {
+                for (auto& v : o.fields) root_val(v);
+            }
+        }
         if (o.is_array && o.elems.references()) {
             const size_t n = o.elems.size();
             VMS_HEAP(g_gc_array_refs_scanned) += n;
@@ -2943,6 +3146,7 @@ static void configure_runtime_diagnostics() {
     const bool b5_par_raster_ref = b5_ref_all || j2me_paths::root_entry_stat("m3g-parallel-raster.reference.enable")==0;
     const bool b5_qpar_ref = b5_par_raster_ref || j2me_paths::root_entry_stat("m3g-queue-parallel.reference.enable")==0;
     const bool audio_m3g_pump_ref = j2me_paths::root_entry_stat("audio-m3g-pump.reference.enable")==0;
+    const bool micro3d_nat_ref = j2me_paths::root_entry_stat("micro3d-native.reference.enable")==0;
 #elif defined(__SWITCH__)
     const bool b5_ref_all = stat("sdmc:/switch/j2me/m3g-batch5.reference.enable", &fill_marker)==0;
     const bool b5_leaf_ref = b5_ref_all || stat("sdmc:/switch/j2me/leaf-batch5.reference.enable", &fill_marker)==0;
@@ -2957,6 +3161,7 @@ static void configure_runtime_diagnostics() {
     const bool b5_par_raster_ref = b5_ref_all || stat("sdmc:/switch/j2me/m3g-parallel-raster.reference.enable", &fill_marker)==0;
     const bool b5_qpar_ref = b5_par_raster_ref || stat("sdmc:/switch/j2me/m3g-queue-parallel.reference.enable", &fill_marker)==0;
     const bool audio_m3g_pump_ref = stat("sdmc:/switch/j2me/audio-m3g-pump.reference.enable", &fill_marker)==0;
+    const bool micro3d_nat_ref = stat("sdmc:/switch/j2me/micro3d-native.reference.enable", &fill_marker)==0;
 #else
     const bool b5_ref_all = fill_env("J2ME_M3G_BATCH5_REFERENCE");
     const bool b5_leaf_ref = b5_ref_all || fill_env("J2ME_LEAF_BATCH5_REFERENCE");
@@ -2971,7 +3176,10 @@ static void configure_runtime_diagnostics() {
     const bool b5_par_raster_ref = b5_ref_all || fill_env("J2ME_M3G_PARALLEL_RASTER_REFERENCE");
     const bool b5_qpar_ref = b5_par_raster_ref || fill_env("J2ME_M3G_QUEUE_PARALLEL_REFERENCE");
     const bool audio_m3g_pump_ref = fill_env("J2ME_AUDIO_M3G_PUMP_REFERENCE");
+    const bool micro3d_nat_ref = fill_env("J2ME_MICRO3D_NATIVE_REFERENCE");
 #endif
+    micro3d_native::enabled = !micro3d_nat_ref;
+    micro3d_native::parallel_enabled = !b5_par_raster_ref;
     m3g_batch4::leaf5_enabled = !b5_leaf_ref;
     m3g_batch4::scene5_enabled = !b5_scene_ref;
     m3g_batch4::lit5_enabled = !b5_lit_ref;
@@ -3286,7 +3494,15 @@ static int64_t idle_sleep_ms() {
         if (t.wake > now && (t.state == ThreadState::Sleeping || t.state == ThreadState::Waiting || t.state == ThreadState::Joining))
             delay = std::min(delay, t.wake - now);
     }
-    if (frame_pace || delay <= 2) return 0;
+    if (delay <= 2) return 0;
+    if (frame_pace) {
+#if defined(J2ME_HOST_VITA)
+        // Vita acquire_frame() is non-blocking; nap cleanly while keeping >=2ms headroom for pace alignment.
+        return std::min<int64_t>(delay - 2, 4);
+#else
+        return 0;
+#endif
+    }
     if (delay == INT64_MAX) return 4;
     return std::min<int64_t>(delay, 8);
 }
@@ -3679,25 +3895,30 @@ static void host_events(bool callbacks) {
             if(VMS_RS(g_current))if(Method* m=find_method(VMS_HEAP(g_heap)[VMS_RS(g_current)].cls,"dismiss","()V",true))run(m,{Value::of_ref(VMS_RS(g_current))});
             display_visibility();
         }
+        media_events::collect();
         if(!VMS_EXEC(g_completed_paint241).exhausted() && !VMS_EXEC(g_completed_paint241).skip_prepaint(VMS_RS(g_current)) &&
            !VMS_EXEC(g_serial_calls).empty() && VMS_RS(g_repaint) && (!VMS_EXEC(g_speed_frame_open) || speed_pending_group())) {S0_ENTRY(S0Trace::E_SERIAL_PREPAINT);VMS_RS(g_repaint)=false;repaint_current();}
         // A callback owed after the prior turn's completed paint runs before
         // a new self-repaint. No callback is dropped, reordered in its queue,
         // or interrupted; synchronous serviceRepaints still completes inline.
         size_t count=(VMS_EXEC(g_completed_paint241).exhausted() || (speed_period_us() && VMS_EXEC(g_speed_serial_serviced))) ? 0 : std::min<size_t>(VMS_EXEC(g_serial_calls).size(),64);
+        if(count && media_events::pending(VMS_EXEC(g_serial_calls).front()))count=0;
         if(count)VMS_EXEC(g_completed_paint241).serviced_serial();
         if(count && speed_period_us())VMS_EXEC(g_speed_serial_serviced)=true;
         while(count-- && !VMS_EXEC(g_serial_calls).empty() && !VMS_EXEC(g_notify_destroyed) && !VMS_EXEC(g_notify_paused)) {
+            if(media_events::pending(VMS_EXEC(g_serial_calls).front()))break;
             p1_serial_pop();const size_t queued=VMS_EXEC(g_serial_calls).size();int ref=VMS_EXEC(g_serial_calls).front();VMS_EXEC(g_serial_calls).pop_front();
             { RootScope roots(ReentrySite::Serial,{&ref}); cont_run_serial(ref,queued); } // S5: popped Runnable is only in C++ now
             if(VMS_EXEC(g_speed_frame_open) || VMS_EXEC(g_completed_paint241).exhausted())break;
         }
-        int handle;
-        for(int n=0;n<64 && !VMS_EXEC(g_notify_destroyed) && p7_poll_end(handle);++n) {
-            audio_event("end handle="+std::to_string(handle)+" media_us="+std::to_string(VMS_PLAT(g_audio).time(handle)));
-            if(VMS_PLAT(g_tones).erase(handle)) {VMS_PLAT(g_audio).close(handle);continue;}
-            auto found=VMS_CL(g_class_index).find("javax/microedition/media/NativePlayer");
-            if(found!=VMS_CL(g_class_index).end())if(Method* m=find_method(found->second,"dispatchEnd","(I)V",false))run(m,{Value::of_i(handle)});
+        if(p7_pending_ends() && media_events::queued_player_class()<0) {
+            int handle;
+            for(int n=0;n<64 && !VMS_EXEC(g_notify_destroyed) && p7_poll_end(handle);++n) {
+                audio_event("end handle="+std::to_string(handle)+" media_us="+std::to_string(VMS_PLAT(g_audio).time(handle)));
+                if(VMS_PLAT(g_tones).erase(handle)) {VMS_PLAT(g_audio).close(handle);continue;}
+                auto found=VMS_CL(g_class_index).find("javax/microedition/media/NativePlayer");
+                if(found!=VMS_CL(g_class_index).end())if(Method* m=find_method(found->second,"dispatchEnd","(I)V",false))run(m,{Value::of_i(handle)});
+            }
         }
     }
     VMS_EXEC(g_lifecycle_busy)=false;
@@ -3725,8 +3946,13 @@ static void speed_wait_until_us(int64_t due, bool account_added) {
         const int64_t left=due-paint_clock_us();
         if(left<=0)break;
         const int64_t sleep_started=paint_clock_us();
+#if defined(J2ME_HOST_VITA)
+        const int64_t wait_slice=VMS_PLAT(g_audio_sink).asyncRenderActive()?8000:2000;
+#else
+        constexpr int64_t wait_slice=2000;
+#endif
         { RuntimeProfileScope wait(VMS_EXEC(g_runtime_profile),RuntimeProfile::Kind::CapWait);
-          if(!p86w::g_spin){ P7_SCOPE(Idle); std::this_thread::sleep_for(std::chrono::microseconds(std::min<int64_t>(2000,left))); }
+          if(!p86w::g_spin){ P7_SCOPE(Idle); std::this_thread::sleep_for(std::chrono::microseconds(std::min<int64_t>(wait_slice,left))); }
           else if(left>2000){ P7_SCOPE(Idle); std::this_thread::sleep_for(std::chrono::microseconds(std::min<int64_t>(2000,left-2000))); }
           else p86_wait_until_us(due); }
         VMS_EXEC(g_speed_slept_us)+=paint_clock_us()-sleep_started;
@@ -4360,19 +4586,7 @@ static void dispatch_key(int code, bool release) {
     if (!release && !VMS_EXEC(g_thread_live)) repaint_current();
 }
 static uint32_t crc32(const uint8_t* data, size_t n) {
-    static uint32_t table[256];
-    static bool ready = false;
-    if (!ready) {
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xedb88320u & -(c & 1));
-            table[i] = c;
-        }
-        ready = true;
-    }
-    uint32_t c = 0xffffffffu;
-    for (size_t i = 0; i < n; ++i) c = table[(c ^ data[i]) & 0xffu] ^ (c >> 8);
-    return ~c;
+    return archive_crc32::compute(data, n);
 }
 static uint32_t adler32(const uint8_t* data, size_t n) {
     uint32_t a = 1, b = 0;
@@ -4666,6 +4880,9 @@ static void maybe_emit_runtime_stats(){
             m3g_submesh242::report();
             m3g_batch4::report();
         }
+        if(micro3d_native::stats.flush_hits||micro3d_native::stats.vtx_hits) {
+            micro3d_native::report();
+        }
         emit_loading_runtime_stats();
         drain_runtime_stat_windows(false);
         emit_vita_realtime_observation(vita_audio,report_began,false,0,0);
@@ -4679,6 +4896,7 @@ static void maybe_emit_runtime_stats(){
     report_m3g_primitive_fill();
     m3g_submesh242::report();
     m3g_batch4::report();
+    if(micro3d_native::stats.flush_hits||micro3d_native::stats.vtx_hits) micro3d_native::report();
 #endif
 #ifdef __SWITCH__
     report_cpu_clock(false);

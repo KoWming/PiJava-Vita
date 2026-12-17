@@ -13,7 +13,12 @@ struct LoadingIntrinsicStats {
     uint64_t hash_bytes = 0, hash_units = 0;
 };
 namespace loading_intrinsics {
-struct State { bool enabled = true, hash_enabled = true; LoadingIntrinsicStats counters; };
+struct State {
+    bool enabled = true, hash_enabled = true;
+    LoadingIntrinsicStats counters;
+    uint64_t cid_epoch = UINT64_MAX;
+    int cached_cid[7] = {-1, -1, -1, -1, -1, -1, -1};
+};
 static State& state() { static State value; return value; }
 static const char* class_sha(int kind) {
     switch (kind) {
@@ -37,15 +42,28 @@ static bool exact(int ref, int kind) {
 }
 static bool byte_array(int ref) {
     return valid_ref(ref) && VMS_HEAP(g_heap)[ref].is_array &&
-        VMS_HEAP(g_heap)[ref].array_desc == "[B" &&
+        VMS_HEAP(g_heap)[ref].elems.kind() == 'B' &&
         (VMS_HEAP(g_heap)[ref].elems.empty() || VMS_HEAP(g_heap)[ref].elems.read_bytes());
 }
-static bool class_ready(const char* name, int kind) {
+static int cached_class_id(const char* name, int kind) {
+    auto& st = state();
+    if (st.cid_epoch != resver::g_epoch) {
+        st.cid_epoch = resver::g_epoch;
+        for (int& c : st.cached_cid) c = -1;
+    }
+    int cid = (kind > 0 && kind < 7) ? st.cached_cid[kind] : -1;
+    if (valid_class(cid) && VMS_CL(g_classes)[cid].loading_class == kind) return cid;
     // NEVER probe ensure_class here: its load/init is observable on the Java path.
     const auto it = VMS_CL(g_class_index).find(name);
-    return it != VMS_CL(g_class_index).end() && valid_class(it->second) &&
-        VMS_CL(g_classes)[it->second].loading_class == kind &&
-        VMS_CL(g_classes)[it->second].init_state == 2;
+    if (it == VMS_CL(g_class_index).end() || !valid_class(it->second) ||
+        VMS_CL(g_classes)[it->second].loading_class != kind) return -1;
+    cid = it->second;
+    if (kind > 0 && kind < 7) st.cached_cid[kind] = cid;
+    return cid;
+}
+static bool class_ready(const char* name, int kind) {
+    const int cid = cached_class_id(name, kind);
+    return cid >= 0 && VMS_CL(g_classes)[cid].init_state == 2;
 }
 static bool string_ready() { return class_ready("java/lang/String", LoadingString); }
 } // namespace loading_intrinsics
@@ -147,10 +165,9 @@ static bool loading_intrinsic_dispatch(int kind, const Method* method, Value* ar
         // Profiling must retain the Java length/charAt call tree. Neither this
         // gate nor any readiness probe may initialize/load a class or callback.
         if (!string_hash_intrinsics_enabled() || VMS_EXEC(g_execution_profile).enabled ||
-            !loading_intrinsics::exact(self, LoadingString) || VMS_HEAP(g_heap)[self].cls != method->class_id ||
-            !loading_intrinsics::string_ready()) return fallback();
-        const auto string_class = VMS_CL(g_class_index).find("java/lang/String");
-        if (string_class == VMS_CL(g_class_index).end() || string_class->second != method->class_id) return fallback();
+            !loading_intrinsics::exact(self, LoadingString) || VMS_HEAP(g_heap)[self].cls != method->class_id) return fallback();
+        const int string_cid = loading_intrinsics::cached_class_id("java/lang/String", LoadingString);
+        if (string_cid != method->class_id || VMS_CL(g_classes)[string_cid].init_state != 2) return fallback();
         int32_t hash;
         size_t units;
         if (!j2me_loading::string_hash_code(VMS_HEAP(g_heap)[self].text, hash, units, utf8_next)) return fallback();

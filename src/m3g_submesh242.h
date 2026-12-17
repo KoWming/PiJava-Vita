@@ -1014,6 +1014,13 @@ struct BaseTri {
     uint32_t co[3];
     float uv[4][6];
     float area;
+    // Precomputed once before 3-core SMP dispatch (avoiding 3x redundant
+    // ceil/floor/hypot/divisions across parallel bands).
+    float inv_area, offset;
+    float dx_v[3], dy_v[3], inv_dy_v[3], ax_v[3], ay_v[3];
+    int i_minx, i_maxx, i_miny, i_maxy;
+    bool tl_v[3];
+    bool constZ;
 };
 
 struct Base208Plan {
@@ -1146,27 +1153,12 @@ static void exec_base208_plan(const Base208Plan& P, int band, int num_bands, int
     };
 
     for (const BaseTri& bt : P.tris) {
-        float area = bt.area;
-        if (std::fabs(area) < 1e-6f) continue;
-        int order[3] = {0, 1, 2};
-        if (area < 0.0f) { std::swap(order[1], order[2]); area = -area; }
-        const float inv_area = 1.0f / area;
-        const float minx = std::max(float(ll), std::ceil(std::min({bt.x[0], bt.x[1], bt.x[2]}) - 0.5f));
-        const float maxx = std::min(float(rr), std::floor(std::max({bt.x[0], bt.x[1], bt.x[2]}) - 0.5f) + 1.0f);
-        const float miny = std::max(float(tt), std::ceil(std::min({bt.y[0], bt.y[1], bt.y[2]}) - 0.5f));
-        const float maxy = std::min(float(bb), std::floor(std::max({bt.y[0], bt.y[1], bt.y[2]}) - 0.5f) + 1.0f);
-        if (minx >= maxx || miny >= maxy) continue;
-        const int i_minx = int(minx), i_maxx = int(maxx);
-        const int i_miny = int(miny), i_maxy = int(maxy);
+        const float inv_area = bt.inv_area;
+        const int i_minx = bt.i_minx, i_maxx = bt.i_maxx;
+        const int i_miny = bt.i_miny, i_maxy = bt.i_maxy;
+        const float minx = float(i_minx);
         const int span_w = i_maxx - i_minx;
-        float offset = 0.0f;
-        if (depthEnabled && (factor != 0 || dunits != 0)) {
-            const float denom = (bt.x[1] - bt.x[0]) * (bt.y[2] - bt.y[0]) - (bt.y[1] - bt.y[0]) * (bt.x[2] - bt.x[0]);
-            const float dzdx = ((bt.z[1] - bt.z[0]) * (bt.y[2] - bt.y[0]) - (bt.z[2] - bt.z[0]) * (bt.y[1] - bt.y[0])) / denom;
-            const float dzdy = ((bt.x[1] - bt.x[0]) * (bt.z[2] - bt.z[0]) - (bt.x[2] - bt.x[0]) * (bt.z[1] - bt.z[0])) / denom;
-            offset = factor * std::hypot(dzdx, dzdy) + dunits * 1e-7f;
-            if (!std::isfinite(offset)) offset = 0.0f;
-        }
+        const float offset = bt.offset;
         float vcf[3][4];
         if (hasColors) {
             for (int i = 0; i < 3; ++i) {
@@ -1176,19 +1168,13 @@ static void exec_base208_plan(const Base208Plan& P, int band, int num_bands, int
                 vcf[i][2] = float(vc[2]); vcf[i][3] = float(vc[3]);
             }
         }
-        bool tl_v[3];
-        float dx_v[3], dy_v[3], inv_dy_v[3], ax_v[3], ay_v[3];
-        for (int k = 0; k < 3; ++k) {
-            const int slot = order[k];
-            const int a = order[(k + 1) % 3], c = order[(k + 2) % 3];
-            dx_v[slot] = bt.x[c] - bt.x[a];
-            dy_v[slot] = bt.y[c] - bt.y[a];
-            inv_dy_v[slot] = (dy_v[slot] != 0.0f) ? (1.0f / dy_v[slot]) : 0.0f;
-            tl_v[slot] = dy_v[slot] < 0.0f || (dy_v[slot] == 0.0f && dx_v[slot] > 0.0f);
-            ax_v[slot] = bt.x[a];
-            ay_v[slot] = bt.y[a];
-        }
-        const bool constZ = depthEnabled && offset == 0.0f && bt.z[0] == bt.z[1] && bt.z[1] == bt.z[2];
+        const bool* const tl_v = bt.tl_v;
+        const float* const dx_v = bt.dx_v;
+        const float* const dy_v = bt.dy_v;
+        const float* const inv_dy_v = bt.inv_dy_v;
+        const float* const ax_v = bt.ax_v;
+        const float* const ay_v = bt.ay_v;
+        const bool constZ = bt.constZ;
         const float z0 = bt.z[0], z1 = bt.z[1], z2 = bt.z[2];
         const float iw0 = bt.iw[0], iw1 = bt.iw[1], iw2 = bt.iw[2];
         const float u00 = tcount ? bt.uv[0][0] : 0.0f, u01 = tcount ? bt.uv[0][2] : 0.0f, u02 = tcount ? bt.uv[0][4] : 0.0f;
@@ -1437,6 +1423,42 @@ static void exec_base208_plan(const Base208Plan& P, int band, int num_bands, int
                             const int32x4_t bg_pix = vld1q_s32(row_pix + px_off);
                             vst1q_s32(row_pix + px_off, vbslq_s32(mask, vreinterpretq_s32_u32(v_fg), bg_pix));
                             band_drawn += uint64_t((m0_l & 1u) + (m1_l & 1u) + (m2_l & 1u) + (m3_l & 1u));
+                        }
+                    } else if (mode == 64 && colorWrite && alphaWrite) {
+                        // Wave 3: 4-pixel NEON ALPHA compositing, bit-exact with m3g_composite.
+                        const uint32x4_t fg_a = vshrq_n_u32(v_fg, 24);
+                        const uint32x4_t v_alpha = (alphaFactor == 256)
+                            ? fg_a
+                            : vshrq_n_u32(vmulq_n_u32(fg_a, uint32_t(alphaFactor)), 8);
+                        const uint32x4_t a_pass = vcgeq_s32(vreinterpretq_s32_u32(v_alpha), vdupq_n_s32(threshInt));
+                        const uint32x4_t eff_mask = vandq_u32(mask, a_pass);
+                        const uint32x2_t eff_any = vorr_u32(vget_low_u32(eff_mask), vget_high_u32(eff_mask));
+                        if (vget_lane_u64(vreinterpret_u64_u32(eff_any), 0) != 0u) {
+                            if (fast_depth_write) {
+                                const int16x4_t cur_d16 = vld1_s16(row_dep + px_off);
+                                vst1_s16(row_dep + px_off, vbsl_s16(vmovn_u32(eff_mask), vmovn_s32(v_depth), cur_d16));
+                            }
+                            const uint32x4_t bg_u32 = vreinterpretq_u32_s32(vld1q_s32(row_pix + px_off));
+                            const uint32x4_t v_255 = vdupq_n_u32(255u);
+                            const uint32x4_t v_a_cl = vminq_u32(v_alpha, v_255);
+                            const uint32x4_t v_inv = vsubq_u32(v_255, v_a_cl);
+                            const uint32x4_t is_zero = vceqq_u32(v_alpha, vdupq_n_u32(0u));
+                            const uint32x4_t is_full = vcgeq_u32(v_alpha, v_255);
+                            const uint32x4_t m255 = v_255;
+                            const uint32x4_t o_b = vshrq_n_u32(vaddq_u32(vmulq_u32(vandq_u32(v_fg, m255), v_a_cl),
+                                                                         vmulq_u32(vandq_u32(bg_u32, m255), v_inv)), 8);
+                            const uint32x4_t o_g = vshrq_n_u32(vaddq_u32(vmulq_u32(vandq_u32(vshrq_n_u32(v_fg, 8), m255), v_a_cl),
+                                                                         vmulq_u32(vandq_u32(vshrq_n_u32(bg_u32, 8), m255), v_inv)), 8);
+                            const uint32x4_t o_r = vshrq_n_u32(vaddq_u32(vmulq_u32(vandq_u32(vshrq_n_u32(v_fg, 16), m255), v_a_cl),
+                                                                         vmulq_u32(vandq_u32(vshrq_n_u32(bg_u32, 16), m255), v_inv)), 8);
+                            const uint32x4_t o_a = vminq_u32(vaddq_u32(v_a_cl, vshrq_n_u32(vmulq_u32(vshrq_n_u32(bg_u32, 24), v_inv), 8)), v_255);
+                            uint32x4_t blended = vorrq_u32(vorrq_u32(vshlq_n_u32(o_a, 24), vshlq_n_u32(o_r, 16)),
+                                                           vorrq_u32(vshlq_n_u32(o_g, 8), o_b));
+                            blended = vbslq_u32(is_full, v_fg, blended);
+                            blended = vbslq_u32(is_zero, bg_u32, blended);
+                            vst1q_s32(row_pix + px_off, vreinterpretq_s32_u32(vbslq_u32(eff_mask, blended, bg_u32)));
+                            band_drawn += uint64_t((vgetq_lane_u32(eff_mask, 0) & 1u) + (vgetq_lane_u32(eff_mask, 1) & 1u) +
+                                                   (vgetq_lane_u32(eff_mask, 2) & 1u) + (vgetq_lane_u32(eff_mask, 3) & 1u));
                         }
                     } else {
                         uint32_t fg_a[4];
@@ -1874,7 +1896,7 @@ static bool raster_base_level208(int g, int appearance, ArrayStorage* pool, int 
     if (!base208_enabled || count <= 0 || (!pool && !directTris)) return false;
     int hints = 0, w = 0, h = 0, ox = 0, oy = 0, vx = 0, vy = 0, l = 0, t = 0, r = 0, b = 0;
     int depthEnabled = 0, alphaFactor = 0;
-    if (!m3g_int(g, "hints", "I", hints) || hints != 0) return false;
+    if (!m3g_int(g, "hints", "I", hints) || (hints & 6) != 0) return false;
     if (appearance && m3g_ref(appearance, "fog", "Ljavax/microedition/m3g/Fog;")) return false;
     if (!m3g_int(g, "canvasWidth", "I", w) || !m3g_int(g, "canvasHeight", "I", h) ||
         w <= 0 || h <= 0 || w > 1024 || h > 1024 ||
@@ -2083,20 +2105,48 @@ static bool raster_base_level208(int g, int appearance, ArrayStorage* pool, int 
 
         VMS_RS(g_m3g_native_triangles) += tris.size();
         int64_t est_bbox_pixels = 0;
+        std::vector<BaseTri> pre_tris;
         if (ll < rr && tt < bb) {
-            for (const BaseTri& bt : tris) {
-                if (std::fabs(bt.area) < 1e-6f) continue;
+            pre_tris.reserve(tris.size());
+            for (BaseTri bt : tris) {
+                float area = bt.area;
+                if (std::fabs(area) < 1e-6f) continue;
+                int order[3] = {0, 1, 2};
+                if (area < 0.0f) { std::swap(order[1], order[2]); area = -area; }
                 const float minx = std::max(float(ll), std::ceil(std::min({bt.x[0], bt.x[1], bt.x[2]}) - 0.5f));
                 const float maxx = std::min(float(rr), std::floor(std::max({bt.x[0], bt.x[1], bt.x[2]}) - 0.5f) + 1.0f);
                 const float miny = std::max(float(tt), std::ceil(std::min({bt.y[0], bt.y[1], bt.y[2]}) - 0.5f));
                 const float maxy = std::min(float(bb), std::floor(std::max({bt.y[0], bt.y[1], bt.y[2]}) - 0.5f) + 1.0f);
-                if (minx < maxx && miny < maxy) {
-                    est_bbox_pixels += int64_t(int(maxx) - int(minx)) * int64_t(int(maxy) - int(miny));
+                if (minx >= maxx || miny >= maxy) continue;
+                bt.inv_area = 1.0f / area;
+                bt.i_minx = int(minx); bt.i_maxx = int(maxx);
+                bt.i_miny = int(miny); bt.i_maxy = int(maxy);
+                est_bbox_pixels += int64_t(bt.i_maxx - bt.i_minx) * int64_t(bt.i_maxy - bt.i_miny);
+                float offset = 0.0f;
+                if (depthEnabled && (factor != 0 || dunits != 0)) {
+                    const float denom = (bt.x[1] - bt.x[0]) * (bt.y[2] - bt.y[0]) - (bt.y[1] - bt.y[0]) * (bt.x[2] - bt.x[0]);
+                    const float dzdx = ((bt.z[1] - bt.z[0]) * (bt.y[2] - bt.y[0]) - (bt.z[2] - bt.z[0]) * (bt.y[1] - bt.y[0])) / denom;
+                    const float dzdy = ((bt.x[1] - bt.x[0]) * (bt.z[2] - bt.z[0]) - (bt.x[2] - bt.x[0]) * (bt.z[1] - bt.z[0])) / denom;
+                    offset = factor * std::hypot(dzdx, dzdy) + dunits * 1e-7f;
+                    if (!std::isfinite(offset)) offset = 0.0f;
                 }
+                bt.offset = offset;
+                for (int k = 0; k < 3; ++k) {
+                    const int slot = order[k];
+                    const int a = order[(k + 1) % 3], c = order[(k + 2) % 3];
+                    bt.dx_v[slot] = bt.x[c] - bt.x[a];
+                    bt.dy_v[slot] = bt.y[c] - bt.y[a];
+                    bt.inv_dy_v[slot] = (bt.dy_v[slot] != 0.0f) ? (1.0f / bt.dy_v[slot]) : 0.0f;
+                    bt.tl_v[slot] = bt.dy_v[slot] < 0.0f || (bt.dy_v[slot] == 0.0f && bt.dx_v[slot] > 0.0f);
+                    bt.ax_v[slot] = bt.x[a];
+                    bt.ay_v[slot] = bt.y[a];
+                }
+                bt.constZ = (depthEnabled != 0) && offset == 0.0f && bt.z[0] == bt.z[1] && bt.z[1] == bt.z[2];
+                pre_tris.push_back(bt);
             }
         }
         plan.est_bbox_pixels = est_bbox_pixels;
-        plan.tris = std::move(tris);
+        plan.tris = std::move(pre_tris);
 
         if (g_queue_batch.can_record()) {
             g_queue_batch.push_base208(std::move(plan));
@@ -2865,38 +2915,61 @@ static bool raster(int triangle_cid, int g, int appearance, int texture_coords_r
                         !std::isfinite(hp.ds[0]) || !std::isfinite(hp.dt[0])) {
                         all_safe = false; break;
                     }
+                    // Wave 3: division-free envelope check (2/pw_min < 5e3 <=> pw_min > 4e-4,
+                    // already implied by pw_min > 1e-3; s_max*(2/pw_min) < 3e6 <=> s_max < 1.5e6*pw_min),
+                    // with O(1) 4-corner fast-accept when both endpoint scanlines stay unclipped.
+                    auto check_scanline_env = [&](float xL_c, float xR_c, float zL_c, float pwL_c, float sr_c, float tr_c) -> bool {
+                        int ixL = m3g_row240::java_f2i(xL_c + 0.999999f);
+                        int ixR = m3g_row240::java_f2i(xR_c + 0.999999f);
+                        if (ixL < cl) ixL = cl;
+                        if (ixR > cr) ixR = cr;
+                        if (ixL >= ixR) return true;
+                        const float diffX = float(ixL) - xL_c;
+                        const float span = float(ixR - ixL);
+                        const float pw0 = pwL_c + diffX * p.pw_step;
+                        const float pw1 = pw0 + p.pw_step * span;
+                        if (!(pw0 > 1.0e-3f && pw1 > 1.0e-3f && pw0 < 1.0e5f && pw1 < 1.0e5f)) return false;
+                        const float pw_min = pw0 < pw1 ? pw0 : pw1;
+                        const float st_lim = 1.49e6f * pw_min;
+                        const float z0 = usesDepth ? ((zL_c + diffX * p.z_step) + p.depth_offset) : -32768.0f;
+                        const float z1 = z0 + p.z_step * span;
+                        const float z_max = std::max(std::fabs(z0), std::fabs(z1)) + abs_zs * 8.0f;
+                        const float s0 = sr_c + diffX * p.ss[0];
+                        const float s1 = s0 + p.ss[0] * span;
+                        const float s_max = std::max(std::fabs(s0), std::fabs(s1)) + abs_ds * 8.0f;
+                        const float t0 = tr_c + diffX * p.ts[0];
+                        const float t1 = t0 + p.ts[0] * span;
+                        const float t_max = std::max(std::fabs(t0), std::fabs(t1)) + abs_dt * 8.0f;
+                        return (z_max < 1.0e8f && s_max < 5.0e5f && t_max < 5.0e5f &&
+                                s_max < st_lim && t_max < st_lim);
+                    };
+                    const float frows_m1 = float(rows - 1);
+                    const float xL_end = hp.xl + hp.dxl * frows_m1;
+                    const float xR_end = hp.xr + hp.dxr * frows_m1;
+                    const bool unclipped_x = (hp.xl >= float(cl) && xL_end >= float(cl) &&
+                                              hp.xr <= float(cr) && xR_end <= float(cr));
+                    if (unclipped_x && rows > 2) {
+                        const float zL_end = hp.zl + hp.dzl * frows_m1;
+                        const float pwL_end = hp.pwl + hp.dpwl * frows_m1;
+                        const float sr_end = hp.sl[0] + hp.ds[0] * frows_m1;
+                        const float tr_end = hp.tl[0] + hp.dt[0] * frows_m1;
+                        // Slightly tighter 1.0e-2 margin absorbs multi-step f32 rounding drift.
+                        if (check_scanline_env(hp.xl, hp.xr, hp.zl, hp.pwl, hp.sl[0], hp.tl[0]) &&
+                            check_scanline_env(xL_end, xR_end, zL_end, pwL_end, sr_end, tr_end)) {
+                            const float pwb0 = hp.pwl, pwb1 = pwL_end;
+                            const float pwe0 = hp.pwl + (hp.xr - hp.xl) * p.pw_step;
+                            const float pwe1 = pwL_end + (xR_end - xL_end) * p.pw_step;
+                            if (pwb0 > 2.0e-3f && pwb1 > 2.0e-3f && pwe0 > 2.0e-3f && pwe1 > 2.0e-3f &&
+                                pwb0 < 9.0e4f && pwb1 < 9.0e4f && pwe0 < 9.0e4f && pwe1 < 9.0e4f) {
+                                continue;
+                            }
+                        }
+                    }
                     float xL = hp.xl, xR = hp.xr, zL = hp.zl, pwL = hp.pwl;
                     float sr = hp.sl[0], tr = hp.tl[0];
                     for (int y = hp.ys; y < hp.ye; ++y, xL += hp.dxl, xR += hp.dxr, zL += hp.dzl, pwL += hp.dpwl) {
                         if (y != hp.ys) { sr += hp.ds[0]; tr += hp.dt[0]; }
-                        int ixL = m3g_row240::java_f2i(xL + 0.999999f);
-                        int ixR = m3g_row240::java_f2i(xR + 0.999999f);
-                        if (ixL < cl) ixL = cl;
-                        if (ixR > cr) ixR = cr;
-                        if (ixL >= ixR) continue;
-                        const float diffX = float(ixL) - xL;
-                        const float span = float(ixR - ixL);
-                        const float pw0 = pwL + diffX * p.pw_step;
-                        const float pw1 = pw0 + p.pw_step * span;
-                        if (!(pw0 > 1.0e-3f && pw1 > 1.0e-3f && pw0 < 1.0e5f && pw1 < 1.0e5f)) {
-                            all_safe = false; break;
-                        }
-                        const float pw_min = pw0 < pw1 ? pw0 : pw1;
-                        const float inv_upper = 2.0f / pw_min;
-                        if (!(inv_upper < 5.0e3f)) { all_safe = false; break; }
-                        const float z0 = usesDepth ? ((zL + diffX * p.z_step) + p.depth_offset) : -32768.0f;
-                        const float z1 = z0 + p.z_step * span;
-                        const float z_max = std::max(std::fabs(z0), std::fabs(z1)) + abs_zs * 8.0f;
-                        const float s0 = sr + diffX * p.ss[0];
-                        const float s1 = s0 + p.ss[0] * span;
-                        const float s_max = std::max(std::fabs(s0), std::fabs(s1)) + abs_ds * 8.0f;
-                        const float t0 = tr + diffX * p.ts[0];
-                        const float t1 = t0 + p.ts[0] * span;
-                        const float t_max = std::max(std::fabs(t0), std::fabs(t1)) + abs_dt * 8.0f;
-                        if (!(z_max < 1.0e8f && s_max < 5.0e5f && t_max < 5.0e5f &&
-                              (s_max * inv_upper) < 3.0e6f && (t_max * inv_upper) < 3.0e6f)) {
-                            all_safe = false; break;
-                        }
+                        if (!check_scanline_env(xL, xR, zL, pwL, sr, tr)) { all_safe = false; break; }
                     }
                 }
             }
@@ -3338,25 +3411,39 @@ static bool run_raster(int cid, int vr, int tr, int material, int shade,
     const bool hasTex = texc->get(0).ref != 0;
     const int units = unitsStat->i;
 
-    // Exact stable insertion sort on sortZ matching m3g_sort_front_to_back (cur.sortZ > key.sortZ).
+    // Wave 3 P0 fix: exact stable descending sort on sortZ matching Triangle.sortFrontToBack
+    // (array[j].sortZ < tri.sortZ -> largest sortZ first for Early-Z!) with persistent scratch
+    // buffers and O(N log N) std::stable_sort when all sortZ values are non-NaN.
     const size_t ucount = size_t(count);
-    std::vector<int> order(ucount);
-    for (int i = 0; i < count; ++i) order[size_t(i)] = i;
-    for (int i = 1; i < count; ++i) {
-        const int keyIdx = order[size_t(i)];
-        const float keyZ = unsorted[size_t(keyIdx)].sortZ;
-        int j = i - 1;
-        while (j >= 0 && unsorted[size_t(order[size_t(j)])].sortZ > keyZ) {
-            order[size_t(j + 1)] = order[size_t(j)];
-            --j;
-        }
-        order[size_t(j + 1)] = keyIdx;
+    static std::vector<int> s_order;
+    static std::vector<EmittedTri> s_sorted;
+    s_order.resize(ucount);
+    bool all_non_nan = true;
+    for (int i = 0; i < count; ++i) {
+        s_order[size_t(i)] = i;
+        if (std::isnan(unsorted[size_t(i)].sortZ)) all_non_nan = false;
     }
-    std::vector<EmittedTri> sorted(ucount);
-    for (int i = 0; i < count; ++i) sorted[size_t(i)] = unsorted[size_t(order[size_t(i)])];
+    if (all_non_nan && count > 24) {
+        std::stable_sort(s_order.begin(), s_order.end(), [&](int a, int b) {
+            return unsorted[size_t(a)].sortZ > unsorted[size_t(b)].sortZ;
+        });
+    } else {
+        for (int i = 1; i < count; ++i) {
+            const int keyIdx = s_order[size_t(i)];
+            const float keyZ = unsorted[size_t(keyIdx)].sortZ;
+            int j = i - 1;
+            while (j >= 0 && unsorted[size_t(s_order[size_t(j)])].sortZ < keyZ) {
+                s_order[size_t(j + 1)] = s_order[size_t(j)];
+                --j;
+            }
+            s_order[size_t(j + 1)] = keyIdx;
+        }
+    }
+    s_sorted.resize(ucount);
+    for (int i = 0; i < count; ++i) s_sorted[size_t(i)] = unsorted[size_t(s_order[size_t(i)])];
 
     if (raster(cid, gfx, appearance, tr, vb, pool, count, hasTex, perspective,
-               units, defColor, sorted.data(), hasColors)) {
+               units, defColor, s_sorted.data(), hasColors)) {
         ++raster_draws;
         last_raster_done = true;
         return true;

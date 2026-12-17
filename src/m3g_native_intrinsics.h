@@ -47,6 +47,7 @@ struct Stats {
     uint64_t lights_hits = 0, lights_fallbacks = 0, lights_added = 0;
     uint64_t flush_hits = 0, flush_fallbacks = 0;
     uint64_t morph_hits = 0, morph_blends = 0;
+    uint64_t skin_hits = 0, skin_blends = 0;
     uint64_t find_hits = 0, find_fallbacks = 0;
     uint64_t pick_hits = 0, pick_fallbacks = 0, pick_aabb_culls = 0;
     uint64_t animate_hits = 0, animate_fallbacks = 0, animate_tracks = 0;
@@ -127,7 +128,7 @@ static void bind_batch5_layout(int cid, const std::vector<uint8_t>& bytes) {
         c.batch5_class = B5Transform;
     } else if (c.name == "javax/microedition/m3g/Graphics3D") {
         if (rms_jar_identity(bytes.data(), bytes.size()) !=
-            "ea9984f10568a51361e8f8fbd8d419d2b51243b6e2ca69f263e4b42fea2cd89c") return;
+            "93f006ec552a628b0bb0f2f8d60fb614857b9e7114cd30a2b16cb43f4c2b45cc") return;
         c.batch5_class = B5Graphics3D;
     } else if (c.name == "javax/microedition/m3g/M3GArrays") {
         if (rms_jar_identity(bytes.data(), bytes.size()) !=
@@ -160,6 +161,7 @@ static void bind_batch5_layout(int cid, const std::vector<uint8_t>& bytes) {
             {"javax/microedition/m3g/World", "39887fd97eceec2a92724b3801bc3f67986ae4fd4bcbb470b96537e62881bdeb"},
             {"javax/microedition/m3g/Mesh", "c56d788c71b8e5fb75ad603bc7694825ed08038f83bb0278af539098f99075a9"},
             {"javax/microedition/m3g/SkinnedMesh", "69b25e15b857d7fa83067ae1d19e5fb6c26c6a5c2a020ced0c6d34e044e943f0"},
+            {"javax/microedition/m3g/SkinnedMesh$BoneData", "7f1606a8a3749a6a271014fb1debe291c1b865867b72f26817e8287bdd3e1513"},
             {"javax/microedition/m3g/Camera", "ba98179b4d270f9f8626c2d540de9473ba0ce934a24eb856a0de4252bbfa4794"},
             {"javax/microedition/m3g/Sprite3D", "a75a9bba0c2edd399e4b136e41ad197e90a08c3cd562fb8a45d9a1fc469df46f"},
             {"javax/microedition/m3g/Light", "5bca987af54e9f49fc63390f12948f2ac52c381f310a7c59a62dd6359665c782"},
@@ -222,6 +224,7 @@ static inline bool batch5_dependency_ready(const char* name, Batch5Class expecte
         "javax/microedition/m3g/IndexBuffer", "javax/microedition/m3g/Transformable",
         "javax/microedition/m3g/AnimationTrack", "javax/microedition/m3g/AnimationController",
         "javax/microedition/m3g/KeyframeSequence",
+        "javax/microedition/m3g/SkinnedMesh", "javax/microedition/m3g/SkinnedMesh$BoneData",
     };
     for (const auto& key : keys) {
         if (key != name) continue;
@@ -1050,7 +1053,52 @@ static bool morph_mesh_native(int mm_ref) {
             int8_t* o_raw = reinterpret_cast<int8_t*>(mp.out_arr->begin_primitive_copy_write('B'));
             // Nonempty typed storage and disjoint output were checked above.
             // One Java arraycopy destination barrier; sources stay read-only.
-            for (size_t i = 0; i < mp.total; ++i) {
+            size_t i = 0;
+#if defined(__ARM_NEON)
+            const int lo_b = mp.is_unsigned ? 0 : -128, hi_b = mp.is_unsigned ? 255 : 127;
+            const float32x4_t v_zero = vdupq_n_f32(0.0f);
+            const float32x4_t v_p5 = vdupq_n_f32(0.5f), v_m5 = vdupq_n_f32(-0.5f);
+            const float32x4_t v_lo_f = vdupq_n_f32(float(lo_b)), v_hi_f = vdupq_n_f32(float(hi_b));
+            bool all_w_finite = true;
+            for (size_t t = 0; t < nt; ++t) if (!std::isfinite(w_vals[t])) { all_w_finite = false; break; }
+            if (all_w_finite) {
+                for (; i + 4 <= mp.total; i += 4) {
+                    int32_t bv_a[4];
+                    if (mp.is_unsigned) {
+                        bv_a[0] = uint8_t(b_raw[i]); bv_a[1] = uint8_t(b_raw[i + 1]);
+                        bv_a[2] = uint8_t(b_raw[i + 2]); bv_a[3] = uint8_t(b_raw[i + 3]);
+                    } else {
+                        bv_a[0] = b_raw[i]; bv_a[1] = b_raw[i + 1];
+                        bv_a[2] = b_raw[i + 2]; bv_a[3] = b_raw[i + 3];
+                    }
+                    const int32x4_t vbv = vld1q_s32(bv_a);
+                    float32x4_t acc = vcvtq_f32_s32(vbv);
+                    for (size_t t = 0; t < nt; ++t) {
+                        int32_t tv_a[4];
+                        const int8_t* tr = t_raw[t] + i;
+                        if (mp.is_unsigned) {
+                            tv_a[0] = uint8_t(tr[0]); tv_a[1] = uint8_t(tr[1]);
+                            tv_a[2] = uint8_t(tr[2]); tv_a[3] = uint8_t(tr[3]);
+                        } else {
+                            tv_a[0] = tr[0]; tv_a[1] = tr[1];
+                            tv_a[2] = tr[2]; tv_a[3] = tr[3];
+                        }
+                        const float32x4_t diff = vcvtq_f32_s32(vsubq_s32(vld1q_s32(tv_a), vbv));
+                        acc = vaddq_f32(acc, vmulq_n_f32(diff, w_vals[t]));
+                    }
+                    const uint32x4_t gt0 = vcgtq_f32(acc, v_zero);
+                    const float32x4_t rnd = vaddq_f32(acc, vbslq_f32(gt0, v_p5, v_m5));
+                    const float32x4_t cl = vminq_f32(vmaxq_f32(rnd, v_lo_f), v_hi_f);
+                    int32_t out_a[4];
+                    vst1q_s32(out_a, vcvtq_s32_f32(cl));
+                    o_raw[i] = int8_t(uint8_t(out_a[0]));
+                    o_raw[i + 1] = int8_t(uint8_t(out_a[1]));
+                    o_raw[i + 2] = int8_t(uint8_t(out_a[2]));
+                    o_raw[i + 3] = int8_t(uint8_t(out_a[3]));
+                }
+            }
+#endif
+            for (; i < mp.total; ++i) {
                 const int bv = mp.is_unsigned ? int(uint8_t(b_raw[i])) : int(b_raw[i]);
                 float acc = float(bv);
                 for (size_t t = 0; t < nt; ++t) {
@@ -1066,7 +1114,30 @@ static bool morph_mesh_native(int mm_ref) {
             for (size_t t = 0; t < nt; ++t)
                 t_raw[t] = static_cast<const ArrayStorage&>(*mp.tgt_arr[t]).short_data();
             int16_t* o_raw = reinterpret_cast<int16_t*>(mp.out_arr->begin_primitive_copy_write('S'));
-            for (size_t i = 0; i < mp.total; ++i) {
+            size_t i = 0;
+#if defined(__ARM_NEON)
+            const float32x4_t v_zero = vdupq_n_f32(0.0f);
+            const float32x4_t v_p5 = vdupq_n_f32(0.5f), v_m5 = vdupq_n_f32(-0.5f);
+            const float32x4_t v_lo_f = vdupq_n_f32(-32768.0f), v_hi_f = vdupq_n_f32(32767.0f);
+            bool all_w_finite = true;
+            for (size_t t = 0; t < nt; ++t) if (!std::isfinite(w_vals[t])) { all_w_finite = false; break; }
+            if (all_w_finite) {
+                for (; i + 4 <= mp.total; i += 4) {
+                    const int32x4_t vbv = vmovl_s16(vld1_s16(b_raw + i));
+                    float32x4_t acc = vcvtq_f32_s32(vbv);
+                    for (size_t t = 0; t < nt; ++t) {
+                        const int32x4_t vtv = vmovl_s16(vld1_s16(t_raw[t] + i));
+                        const float32x4_t diff = vcvtq_f32_s32(vsubq_s32(vtv, vbv));
+                        acc = vaddq_f32(acc, vmulq_n_f32(diff, w_vals[t]));
+                    }
+                    const uint32x4_t gt0 = vcgtq_f32(acc, v_zero);
+                    const float32x4_t rnd = vaddq_f32(acc, vbslq_f32(gt0, v_p5, v_m5));
+                    const float32x4_t cl = vminq_f32(vmaxq_f32(rnd, v_lo_f), v_hi_f);
+                    vst1_s16(o_raw + i, vmovn_s32(vcvtq_s32_f32(cl)));
+                }
+            }
+#endif
+            for (; i < mp.total; ++i) {
                 const int bv = int(b_raw[i]);
                 float acc = float(bv);
                 for (size_t t = 0; t < nt; ++t) acc += w_vals[t] * float(int(t_raw[t][i]) - bv);
@@ -1076,6 +1147,320 @@ static bool morph_mesh_native(int mm_ref) {
     }
     dirty_arr->set(1, Value::of_i(0));
     ++stats.morph_blends;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3: Exact native equivalent of SkinnedMesh.applySkinning(VertexBuffer)
+// matching SkinnedMesh.java:269-591 with zero Java heap allocations and
+// bone-outer accumulation preserving exact bone 0..N-1 order per vertex.
+// ---------------------------------------------------------------------------
+static int node_transform_to_mat(int from, int target, float out[16]) {
+    int paths[2][128], lengths[2] = {};
+    for (int side = 0; side < 2; ++side) {
+        int r = side ? target : from;
+        if (!r) return -1;
+        while (r) {
+            if (lengths[side] >= 128 || !m3g_mesh242::standard_transformable(r)) return -1;
+            for (int k = 0; k < lengths[side]; ++k) if (paths[side][k] == r) return -1;
+            Value* pf = m3g_field(r, "parent", "Ljavax/microedition/m3g/Node;");
+            if (!pf) return -1;
+            paths[side][lengths[side]++] = r;
+            r = pf->ref;
+        }
+    }
+    if (from == target) { m3g_mesh242::identity_core(out); return 1; }
+    if (paths[0][lengths[0] - 1] != paths[1][lengths[1] - 1]) return 0;
+    int i = lengths[0] - 1, j = lengths[1] - 1;
+    while (i >= 0 && j >= 0 && paths[0][i] == paths[1][j]) { --i; --j; }
+    float acc[2][16], tmp[16], inv[16];
+    m3g_mesh242::identity_core(acc[0]);
+    m3g_mesh242::identity_core(acc[1]);
+    const int counts[2] = {i + 1, j + 1};
+    for (int side = 0; side < 2; ++side) {
+        for (int k = counts[side] - 1; k >= 0; --k) {
+            const int ref = paths[side][k];
+            if (!m3g_mesh242::composite_core(ref, tmp)) return -1;
+            m3g_mesh242::multiply_core(acc[side], tmp, acc[side]);
+        }
+    }
+    if (!m3g_mesh242::inverse_core(acc[1], inv)) return -1;
+    m3g_mesh242::multiply_core(inv, acc[0], out);
+    for (int k = 0; k < 16; ++k) if (!std::isfinite(out[k])) return -1;
+    return 1;
+}
+
+static inline bool monitor_free_for_current_thread(int ref);
+
+#if defined(__GNUC__)
+[[gnu::noinline]]
+#endif
+static bool skin_mesh_native(int sm_ref) {
+    if (!batch5_dependency_ready("javax/microedition/m3g/SkinnedMesh", B5Trusted) ||
+        !batch5_dependency_ready("javax/microedition/m3g/SkinnedMesh$BoneData", B5Trusted) ||
+        !batch5_dependency_ready("javax/microedition/m3g/VertexArray", B5Trusted) ||
+        !batch5_dependency_ready("javax/microedition/m3g/VertexBuffer", B5Trusted) ||
+        !batch5_dependency_ready("javax/microedition/m3g/M3GMath", B5Trusted) ||
+        !batch5_dependency_ready("javax/microedition/m3g/M3GVector", B5Trusted) ||
+        !batch5_dependency_ready("java/util/Vector", B5Vector) ||
+        !batch5_dependency_ready("javax/microedition/m3g/Transform", B5Transform) ||
+        !batch5_dependency_ready("javax/microedition/m3g/Transformable", B5Trusted) ||
+        !batch5_dependency_ready("javax/microedition/m3g/Node", B5Trusted)) return false;
+
+    const int base = m3g_ref(sm_ref, "vertices", "Ljavax/microedition/m3g/VertexBuffer;");
+    const int skinned = m3g_ref(sm_ref, "skinnedVertices", "Ljavax/microedition/m3g/VertexBuffer;");
+    const int bones_mv = m3g_ref(sm_ref, "bones", "Ljavax/microedition/m3g/M3GVector;");
+    if (!base || !skinned || base == skinned || !bones_mv) return false;
+    if (!m3g_texture238::exact_class(base, "javax/microedition/m3g/VertexBuffer") ||
+        !m3g_texture238::exact_class(skinned, "javax/microedition/m3g/VertexBuffer")) return false;
+
+    const int bones_vec = m3g_ref(bones_mv, "elements", "Ljava/util/Vector;");
+    if (!bones_vec || !monitor_free_for_current_thread(bones_vec)) return false;
+    int num_bones = 0;
+    if (!m3g_int(bones_vec, "elementCount", "I", num_bones) || num_bones <= 0 || num_bones > 256) return false;
+    ArrayStorage* bones_data = m3g_array(m3g_ref(bones_vec, "elementData", "[Ljava/lang/Object;"),
+                                         "[Ljava/lang/Object;", size_t(num_bones));
+    if (!bones_data) return false;
+
+    const int bpos_ref = m3g_ref(base, "positions", "Ljavax/microedition/m3g/VertexArray;");
+    const int spos_ref = m3g_ref(skinned, "positions", "Ljavax/microedition/m3g/VertexArray;");
+    if (!bpos_ref || !spos_ref || bpos_ref == spos_ref) return false;
+    ArrayStorage* bpos_arr = nullptr, *spos_arr = nullptr;
+    int nv = 0, nc = 0, ct = 0, snv = 0, snc = 0, sct = 0;
+    if (!m3g_mesh242::vertex(bpos_ref, bpos_arr, nv, nc, ct) ||
+        !m3g_mesh242::vertex(spos_ref, spos_arr, snv, snc, sct)) return false;
+    if (nc > 3 || nv != snv || nc != snc || ct != sct || bpos_arr == spos_arr) return false;
+
+    const int bnorm_ref = m3g_ref(base, "normals", "Ljavax/microedition/m3g/VertexArray;");
+    const int snorm_ref = bnorm_ref ? m3g_ref(skinned, "normals", "Ljavax/microedition/m3g/VertexArray;") : 0;
+    ArrayStorage* bnorm_arr = nullptr, *snorm_arr = nullptr;
+    int bnt = 0, snt = 0;
+    const bool has_norm = (bnorm_ref != 0 && snorm_ref != 0);
+    if (bnorm_ref && !snorm_ref) return false;
+    if (has_norm) {
+        int bnn = 0, bnc = 0, snn = 0, snnc = 0;
+        if (bnorm_ref == snorm_ref ||
+            !m3g_mesh242::vertex(bnorm_ref, bnorm_arr, bnn, bnc, bnt) ||
+            !m3g_mesh242::vertex(snorm_ref, snorm_arr, snn, snnc, snt)) return false;
+        if (bnn != nv || bnc != 3 || nc != 3 || snn != nv || snnc != 3 || bnorm_arr == snorm_arr) return false;
+    }
+
+    int base_scale_bits = 0;
+    const int base_bias_ref = m3g_ref(base, "positionBias", "[F");
+    const int skin_bias_ref = m3g_ref(skinned, "positionBias", "[F");
+    ArrayStorage* base_bias = m3g_array(base_bias_ref, "[F", 3);
+    ArrayStorage* skin_bias = m3g_array(skin_bias_ref, "[F", 3);
+    Value* skin_scale_f = m3g_field(skinned, "positionScale", "F");
+    if (!m3g_int(base, "positionScale", "F", base_scale_bits) ||
+        !base_bias || !skin_bias || base_bias == skin_bias || !skin_scale_f) return false;
+
+    const float scale = bits_f(base_scale_bits);
+    const float biasX = bits_f(base_bias->get(0).i);
+    const float biasY = bits_f(base_bias->get(1).i);
+    const float biasZ = bits_f(base_bias->get(2).i);
+    if (!std::isfinite(scale) || !std::isfinite(biasX) || !std::isfinite(biasY) || !std::isfinite(biasZ)) return false;
+
+    struct SkinBone { float m[16], w; int start, end; };
+    SkinBone sbones[256];
+    for (int b = 0; b < num_bones; ++b) {
+        const int bd = bones_data->get(size_t(b)).ref;
+        if (!bd || !m3g_texture238::exact_class(bd, "javax/microedition/m3g/SkinnedMesh$BoneData")) return false;
+        const int bone_node = m3g_ref(bd, "bone", "Ljavax/microedition/m3g/Node;");
+        const int init_tr = m3g_ref(bd, "initialTransform", "Ljavax/microedition/m3g/Transform;");
+        int fv = 0, cnt = 0, wt = 0;
+        if (!bone_node || !init_tr || !m3g_texture238::exact_class(init_tr, "javax/microedition/m3g/Transform") ||
+            !m3g_int(bd, "firstVertex", "I", fv) || !m3g_int(bd, "numVertices", "I", cnt) ||
+            !m3g_int(bd, "weight", "I", wt)) return false;
+        if (fv < 0 || cnt < 1 || fv > nv - cnt || wt <= 0) return false;
+        float init_m[16], b2m[16];
+        if (!read_transform(init_tr, init_m)) return false;
+        for (int k = 0; k < 16; ++k) if (!std::isfinite(init_m[k])) return false;
+        const int tr_rc = node_transform_to_mat(bone_node, sm_ref, b2m);
+        if (tr_rc < 0) return false;
+        if (tr_rc == 0) m3g_mesh242::identity_core(b2m);
+        m3g_mesh242::multiply_core(b2m, init_m, sbones[b].m);
+        for (int k = 0; k < 16; ++k) if (!std::isfinite(sbones[b].m[k])) return false;
+        sbones[b].start = fv;
+        sbones[b].end = fv + cnt;
+        sbones[b].w = float(wt);
+    }
+
+    // Persistent scratch buffers (VM thread only, zero per-frame allocations).
+    static std::vector<float> s_base_p, s_base_n, s_acc_p, s_acc_n, s_wsum, s_final_p, s_final_n;
+    const size_t unv = size_t(nv);
+    s_base_p.resize(unv * 3u);
+    s_acc_p.assign(unv * 3u, 0.0f);
+    s_wsum.assign(unv, 0.0f);
+    s_final_p.resize(unv * size_t(nc));
+    if (has_norm) {
+        s_base_n.resize(unv * 3u);
+        s_acc_n.assign(unv * 3u, 0.0f);
+        s_final_n.resize(unv * 3u);
+    }
+
+    using m3g_mesh242::add; using m3g_mesh242::sub; using m3g_mesh242::mul;
+    using m3g_mesh242::dot; using m3g_mesh242::divf; using m3g_mesh242::invsqrt;
+
+    if (ct == 1) {
+        const int8_t* raw = reinterpret_cast<const int8_t*>(static_cast<const ArrayStorage&>(*bpos_arr).byte_data());
+        for (size_t i = 0; i < unv; ++i) {
+            const size_t off = i * size_t(nc);
+            s_base_p[i * 3u + 0u] = add(mul(float(raw[off]), scale), biasX);
+            s_base_p[i * 3u + 1u] = add(mul(float(raw[off + 1u]), scale), biasY);
+            s_base_p[i * 3u + 2u] = nc > 2 ? add(mul(float(raw[off + 2u]), scale), biasZ) : 0.0f;
+        }
+    } else {
+        const int16_t* raw = static_cast<const ArrayStorage&>(*bpos_arr).short_data();
+        for (size_t i = 0; i < unv; ++i) {
+            const size_t off = i * size_t(nc);
+            s_base_p[i * 3u + 0u] = add(mul(float(raw[off]), scale), biasX);
+            s_base_p[i * 3u + 1u] = add(mul(float(raw[off + 1u]), scale), biasY);
+            s_base_p[i * 3u + 2u] = nc > 2 ? add(mul(float(raw[off + 2u]), scale), biasZ) : 0.0f;
+        }
+    }
+    if (has_norm) {
+        if (bnt == 1) {
+            const int8_t* raw = reinterpret_cast<const int8_t*>(static_cast<const ArrayStorage&>(*bnorm_arr).byte_data());
+            for (size_t i = 0; i < unv * 3u; ++i) s_base_n[i] = float(raw[i]);
+        } else {
+            const int16_t* raw = static_cast<const ArrayStorage&>(*bnorm_arr).short_data();
+            for (size_t i = 0; i < unv * 3u; ++i) s_base_n[i] = float(raw[i]);
+        }
+    }
+
+    // Bone-outer loop: exact bone 0..num_bones-1 accumulation order per vertex.
+    float* const acc_p = s_acc_p.data();
+    float* const acc_n = has_norm ? s_acc_n.data() : nullptr;
+    float* const wsum = s_wsum.data();
+    const float* const base_p = s_base_p.data();
+    const float* const base_n = has_norm ? s_base_n.data() : nullptr;
+    for (int b = 0; b < num_bones; ++b) {
+        const float* const m = sbones[b].m;
+        const float w = sbones[b].w;
+        const int lo = sbones[b].start, hi = sbones[b].end;
+        for (int v = lo; v < hi; ++v) {
+            const size_t i3 = size_t(v) * 3u;
+            const float x = base_p[i3], y = base_p[i3 + 1u], z = base_p[i3 + 2u];
+            acc_p[i3 + 0u] = add(acc_p[i3 + 0u], mul(add(dot(m[0], x, m[1], y, m[2], z), m[3]), w));
+            acc_p[i3 + 1u] = add(acc_p[i3 + 1u], mul(add(dot(m[4], x, m[5], y, m[6], z), m[7]), w));
+            acc_p[i3 + 2u] = add(acc_p[i3 + 2u], mul(add(dot(m[8], x, m[9], y, m[10], z), m[11]), w));
+            wsum[size_t(v)] = add(wsum[size_t(v)], w);
+            if (has_norm) {
+                const float nx = base_n[i3], ny = base_n[i3 + 1u], nz = base_n[i3 + 2u];
+                acc_n[i3 + 0u] = add(acc_n[i3 + 0u], mul(dot(m[0], nx, m[1], ny, m[2], nz), w));
+                acc_n[i3 + 1u] = add(acc_n[i3 + 1u], mul(dot(m[4], nx, m[5], ny, m[6], nz), w));
+                acc_n[i3 + 2u] = add(acc_n[i3 + 2u], mul(dot(m[8], nx, m[9], ny, m[10], nz), w));
+            }
+        }
+    }
+
+    float minX = 3.4028235e38f, maxX = -3.4028235e38f;
+    float minY = 3.4028235e38f, maxY = -3.4028235e38f;
+    float minZ = (nc > 2) ? 3.4028235e38f : biasZ;
+    float maxZ = (nc > 2) ? -3.4028235e38f : biasZ;
+    float* const fp = s_final_p.data();
+    float* const fn = has_norm ? s_final_n.data() : nullptr;
+
+    for (size_t i = 0; i < unv; ++i) {
+        const size_t i3 = i * 3u;
+        const size_t off = i * size_t(nc);
+        const float ws = wsum[i];
+        float fx, fy, fz;
+        if (ws > 0.0001f) {
+            const float iw = divf(1.0f, ws);
+            fx = mul(acc_p[i3], iw);
+            fy = mul(acc_p[i3 + 1u], iw);
+            fz = mul(acc_p[i3 + 2u], iw);
+        } else {
+            fx = base_p[i3]; fy = base_p[i3 + 1u]; fz = base_p[i3 + 2u];
+        }
+        if (!std::isfinite(fx) || !std::isfinite(fy) || (nc > 2 && !std::isfinite(fz))) return false;
+        fp[off] = fx; fp[off + 1u] = fy;
+        if (fx < minX) minX = fx;
+        if (fx > maxX) maxX = fx;
+        if (fy < minY) minY = fy;
+        if (fy > maxY) maxY = fy;
+        if (nc > 2) {
+            fp[off + 2u] = fz;
+            if (fz < minZ) minZ = fz;
+            if (fz > maxZ) maxZ = fz;
+        }
+        if (has_norm) {
+            float nx, ny, nz;
+            const float onx = base_n[i3], ony = base_n[i3 + 1u], onz = base_n[i3 + 2u];
+            if (ws > 0.0001f) {
+                const float ax = acc_n[i3], ay = acc_n[i3 + 1u], az = acc_n[i3 + 2u];
+                const float lenSq = dot(ax, ax, ay, ay, az, az);
+                if (lenSq > 0.0001f) {
+                    const float il = invsqrt(lenSq);
+                    const float origSq = dot(onx, onx, ony, ony, onz, onz);
+                    const float origLen = mul(origSq, invsqrt(origSq));
+                    nx = mul(mul(ax, il), origLen);
+                    ny = mul(mul(ay, il), origLen);
+                    nz = mul(mul(az, il), origLen);
+                } else {
+                    nx = onx; ny = ony; nz = onz;
+                }
+            } else {
+                nx = onx; ny = ony; nz = onz;
+            }
+            if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz)) return false;
+            fn[i3] = nx; fn[i3 + 1u] = ny; fn[i3 + 2u] = nz;
+        }
+    }
+
+    const float quantMax = (ct == 1) ? 127.0f : 32767.0f;
+    const float halfX = mul(sub(maxX, minX), 0.5f);
+    const float halfY = mul(sub(maxY, minY), 0.5f);
+    const float halfZ = mul(sub(maxZ, minZ), 0.5f);
+    const float maxHalfYZ = halfY > halfZ ? halfY : halfZ;
+    const float maxHalf = halfX > maxHalfYZ ? halfX : maxHalfYZ;
+    float newScale = (maxHalf > 0.0f) ? divf(maxHalf, quantMax) : scale;
+    if (newScale == 0.0f) newScale = 1.0f;
+    const float newBiasX = mul(add(minX, maxX), 0.5f);
+    const float newBiasY = mul(add(minY, maxY), 0.5f);
+    const float newBiasZ = mul(add(minZ, maxZ), 0.5f);
+    const float newInvScale = divf(1.0f, newScale);
+    if (!std::isfinite(newScale) || !std::isfinite(newInvScale) ||
+        !std::isfinite(newBiasX) || !std::isfinite(newBiasY) || !std::isfinite(newBiasZ)) return false;
+
+    auto m3g_round = [](float v) -> int {
+        return v > 0.0f ? m3g_row240::java_f2i(add(v, 0.5f)) : m3g_row240::java_f2i(sub(v, 0.5f));
+    };
+
+    // Commit quantized positions, pose-fitted scale/bias, and quantized normals.
+    const size_t total = unv * size_t(nc);
+    const float newBias[3] = {newBiasX, newBiasY, newBiasZ};
+    if (ct == 1) {
+        int8_t* out = reinterpret_cast<int8_t*>(spos_arr->begin_primitive_copy_write('B'));
+        for (size_t i = 0; i < total; ++i) {
+            const float qv = mul(sub(fp[i], newBias[i % size_t(nc)]), newInvScale);
+            out[i] = int8_t(m3g_mesh242::imax(-128, m3g_mesh242::imin(127, m3g_round(qv))));
+        }
+    } else {
+        int16_t* out = reinterpret_cast<int16_t*>(spos_arr->begin_primitive_copy_write('S'));
+        for (size_t i = 0; i < total; ++i) {
+            const float qv = mul(sub(fp[i], newBias[i % size_t(nc)]), newInvScale);
+            out[i] = int16_t(m3g_mesh242::imax(-32768, m3g_mesh242::imin(32767, m3g_round(qv))));
+        }
+    }
+    skin_scale_f->i = f_bits(newScale);
+    if (!skin_bias->write_floats(0, newBias, 3)) {
+        for (size_t k = 0; k < 3; ++k) skin_bias->set(k, Value::of_i(f_bits(newBias[k])));
+    }
+    if (has_norm) {
+        const size_t ntot = unv * 3u;
+        if (snt == 1) {
+            int8_t* out = reinterpret_cast<int8_t*>(snorm_arr->begin_primitive_copy_write('B'));
+            for (size_t i = 0; i < ntot; ++i)
+                out[i] = int8_t(m3g_mesh242::imax(-128, m3g_mesh242::imin(127, m3g_round(fn[i]))));
+        } else {
+            int16_t* out = reinterpret_cast<int16_t*>(snorm_arr->begin_primitive_copy_write('S'));
+            for (size_t i = 0; i < ntot; ++i)
+                out[i] = int16_t(m3g_mesh242::imax(-32768, m3g_mesh242::imin(32767, m3g_round(fn[i]))));
+        }
+    }
+    ++stats.skin_blends;
     return true;
 }
 
@@ -1111,6 +1496,7 @@ static bool intrinsic_queue_node(int self, int root_node, int root_tr, int root_
     std::vector<PendingOp> ops;
     ops.reserve(32);
     std::vector<int> dirty_morphs;
+    std::vector<int> dirty_skins;
 
     float root_m[16];
     if (root_tr) {
@@ -1136,7 +1522,7 @@ static bool intrinsic_queue_node(int self, int root_node, int root_tr, int root_
 
     auto classify_node = [](int ref) -> int {
         // 0=other (Camera/Light), 1=exact Mesh, 2=exact Sprite3D, 3=exact Group/World,
-        // 4=exact MorphingMesh (Batch 5), -1=unsupported subclass
+        // 4=exact MorphingMesh (Batch 5), 5=exact SkinnedMesh (Wave 3), -1=unsupported subclass
         if (ref <= 0 || size_t(ref) >= VMS_HEAP(g_heap).size()) return -1;
         const int cid = VMS_HEAP(g_heap)[size_t(ref)].cls;
         if (cid < 0 || size_t(cid) >= VMS_CL(g_classes).size()) return -1;
@@ -1145,8 +1531,9 @@ static bool intrinsic_queue_node(int self, int root_node, int root_tr, int root_
         if (nm == "javax/microedition/m3g/Sprite3D") return 2;
         if (nm == "javax/microedition/m3g/Group" || nm == "javax/microedition/m3g/World") return 3;
         if (scene5_enabled && nm == "javax/microedition/m3g/MorphingMesh") return 4;
+        if (scene5_enabled && nm == "javax/microedition/m3g/SkinnedMesh") return 5;
         if (nm == "javax/microedition/m3g/Camera" || nm == "javax/microedition/m3g/Light") return 0;
-        return -1; // SkinnedMesh or custom subclass -> fall back to Java
+        return -1; // custom subclass -> fall back to Java
     };
 
     int visited = 0;
@@ -1164,7 +1551,7 @@ static bool intrinsic_queue_node(int self, int root_node, int root_tr, int root_
         const int af = (cur.parent_alpha * m3g_row240::java_f2i(bits_f(alpha_bits) * 256.0f)) >> 8;
         const int kind = classify_node(cur.node);
         if (kind < 0) { ++stats.queue_fallbacks; return false; }
-        if (kind == 1 || kind == 4) { // Mesh or MorphingMesh
+        if (kind == 1 || kind == 4 || kind == 5) { // Mesh, MorphingMesh, or SkinnedMesh
             int vb = m3g_ref(cur.node, "vertices", "Ljavax/microedition/m3g/VertexBuffer;");
             if (kind == 4) {
                 ArrayStorage* t_arr = m3g_array(m3g_ref(cur.node, "targets", "[Ljavax/microedition/m3g/VertexBuffer;"),
@@ -1177,6 +1564,20 @@ static bool intrinsic_queue_node(int self, int root_node, int root_tr, int root_
                     vb = mvb;
                 }
                 ++stats.morph_hits;
+            } else if (kind == 5) {
+                const int bones_mv = m3g_ref(cur.node, "bones", "Ljavax/microedition/m3g/M3GVector;");
+                const int bones_vec = bones_mv ? m3g_ref(bones_mv, "elements", "Ljava/util/Vector;") : 0;
+                int num_bones = 0;
+                if (!bones_vec || !m3g_int(bones_vec, "elementCount", "I", num_bones)) {
+                    ++stats.queue_fallbacks; return false;
+                }
+                if (num_bones > 0 && vb) {
+                    const int svb = m3g_ref(cur.node, "skinnedVertices", "Ljavax/microedition/m3g/VertexBuffer;");
+                    if (!svb) { ++stats.queue_fallbacks; return false; } // Frame 1: let Java duplicate once
+                    dirty_skins.push_back(cur.node);
+                    vb = svb;
+                }
+                ++stats.skin_hits;
             }
             ArrayStorage* ibs = m3g_array(m3g_ref(cur.node, "submeshes", "[Ljavax/microedition/m3g/IndexBuffer;"),
                                           "[Ljavax/microedition/m3g/IndexBuffer;", 0);
@@ -1273,9 +1674,12 @@ static bool intrinsic_queue_node(int self, int root_node, int root_tr, int root_
     }
     if (!m3g_field(self, "renderOpCount", "I")) { ++stats.queue_fallbacks; return false; }
 
-    // Commit any dirty MorphingMesh vertex updates before mutating render queue arrays.
+    // Commit any dirty MorphingMesh & SkinnedMesh vertex updates before mutating render queue arrays.
     for (int mm_ref : dirty_morphs) {
         if (!morph_mesh_native(mm_ref)) { ++stats.queue_fallbacks; return false; }
+    }
+    for (int sm_ref : dirty_skins) {
+        if (!skin_mesh_native(sm_ref)) { ++stats.queue_fallbacks; return false; }
     }
 
     // Grow render queue arrays natively when new_count > cap (matches Graphics3D.checkRenderOpQueueSize).
@@ -1458,11 +1862,17 @@ static ArrayStorage* ensure_triangle_pool(int tri_cid, size_t total_tris) {
     return m3g_array(new_ref, "[Ljavax/microedition/m3g/Triangle;", need);
 }
 
+struct FlushLightCache {
+    bool populated = false;
+    int num_lights = 0;
+};
+
 #if defined(__GNUC__)
 [[gnu::noinline]]
 #endif
 static bool intrinsic_render_submesh(int self, int vertices, int triangles, int appearance,
-                                     int transform, int scope, int alpha_factor) {
+                                     int transform, int scope, int alpha_factor,
+                                     FlushLightCache* flush_lights = nullptr) {
     if (!frontend_enabled || !m3g_submesh242::enabled()) return false;
     if (!vertices || !triangles || !appearance) { ++stats.submesh_fallbacks; return false; } // preserve Java NPE
     if (!m3g_texture238::exact_class(self, "javax/microedition/m3g/Graphics3D") ||
@@ -1517,10 +1927,12 @@ static bool intrinsic_render_submesh(int self, int vertices, int triangles, int 
             ++stats.submesh_fallbacks; return false;
         }
     }
-    // Validate and snapshot light transforms BEFORE any state mutation.
+    // Validate and snapshot light transforms BEFORE any state mutation (skipped when
+    // already computed & published for this flushRenderQueue pass!).
+    const bool reuse_flush_lights = (flush_lights && flush_lights->populated && flush_lights->num_lights == num_lights);
     float light_mats[32][16];
     bool light_has_tr[32];
-    if (num_lights > 0 && lit5_enabled) {
+    if (num_lights > 0 && lit5_enabled && !reuse_flush_lights) {
         const int cl_vec = m3g_ref(curr_lights, "elements", "Ljava/util/Vector;");
         const int lt_vec = curr_light_trans ? m3g_ref(curr_light_trans, "elements", "Ljava/util/Vector;") : 0;
         if (!cl_vec || !lt_vec || !monitor_free_for_current_thread(cl_vec) || !monitor_free_for_current_thread(lt_vec)) {
@@ -1932,7 +2344,7 @@ static bool intrinsic_render_submesh(int self, int vertices, int triangles, int 
     }
     float light_pos_buf[32 * 4], light_dir_buf[32 * 4];
     float last_light_vec[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    if (num_lights > 0 && lit5_enabled) {
+    if (num_lights > 0 && lit5_enabled && !reuse_flush_lights) {
         for (int li = 0; li < num_lights; ++li) {
             float lt[16];
             mat_identity(lt);
@@ -2026,7 +2438,7 @@ static bool intrinsic_render_submesh(int self, int vertices, int triangles, int 
             ++stats.submesh_fallbacks; return false;
         }
     }
-    if (num_lights > 0 && lit5_enabled) {
+    if (num_lights > 0 && lit5_enabled && !reuse_flush_lights) {
         const size_t lneed = size_t(num_lights) * 4u;
         int lp_ref = m3g_ref(self, "lightEyePos", "[F");
         int ld_ref = m3g_ref(self, "lightEyeDir", "[F");
@@ -2055,6 +2467,10 @@ static bool intrinsic_render_submesh(int self, int vertices, int triangles, int 
             if (!lv_arr->write_floats(0, last_light_vec, 4)) {
                 for (size_t i = 0; i < 4; ++i) lv_arr->set(i, Value::of_i(f_bits(last_light_vec[i])));
             }
+        }
+        if (flush_lights) {
+            flush_lights->populated = true;
+            flush_lights->num_lights = num_lights;
         }
     }
     write_transform(tr_ref, vp_m);
@@ -2449,6 +2865,7 @@ static bool intrinsic_flush_render_queue(int self) {
         m3g_submesh242::g_queue_batch.begin(ps);
     }
 
+    FlushLightCache flush_lights{};
     for (int i = 0; i < n; ++i) {
         obj_data = &VMS_HEAP(g_heap)[size_t(m3g_ref(self, "renderObjData", "[Ljava/lang/Object;"))].elems;
         int_data = &VMS_HEAP(g_heap)[size_t(m3g_ref(self, "renderIntData", "[I"))].elems;
@@ -2469,7 +2886,7 @@ static bool intrinsic_flush_render_queue(int self) {
         } else {
             {
                 NativeScope ns;
-                ok = intrinsic_render_submesh(self, obj, tris, app, tr, scope, alphaFactor);
+                ok = intrinsic_render_submesh(self, obj, tris, app, tr, scope, alphaFactor, &flush_lights);
             }
 #if defined(J2ME_HOST_VITA)
             if (ok && audio_pump_after_submesh) {
@@ -2524,7 +2941,10 @@ static bool intrinsic_flush_render_queue(int self) {
 //   30, 34..36: javax.microedition.m3g.Transform (setIdentity, set, postTranslate, postScale)
 //   33:     javax.microedition.m3g.Object3D (find)
 // ---------------------------------------------------------------------------
-static inline bool intrinsic_leaf_batch5(uint8_t kind, Method* mm, const Value* a, Value& result) {
+#if defined(__GNUC__)
+[[gnu::noinline]]
+#endif
+static bool intrinsic_leaf_batch5(uint8_t kind, Method* mm, const Value* a, Value& result) {
     if (!leaf5_enabled) return false;
     const int self = a[0].ref;
     if (self <= 0 || size_t(self) >= VMS_HEAP(g_heap).size()) return false;
@@ -4162,9 +4582,8 @@ static bool intrinsic_animate(int root_ref, int world_time, Value& out_result) {
                     }
                 }
             }
-            if (onm == "javax/microedition/m3g/SkinnedMesh") {
-                ++stats.animate_fallbacks; return false;
-            }
+            // SkinnedMesh inherits Mesh/Node/Transformable updateProperty unchanged and
+            // registers its skeleton in curReferences (SkinnedMesh.java:54,63).
             // Pre-validate Node ancestor walk if Transformable orientation/translation/scale may fire
             if ((prop == 268 || prop == 270 || prop == 275) && onm != "javax/microedition/m3g/Texture2D") {
                 if (!batch5_dependency_ready("javax/microedition/m3g/Transform", B5Transform) ||
@@ -4777,6 +5196,7 @@ static inline uint8_t classify_method(Method* mm) {
             if (mm->name == "resetLights" && mm->desc == "()V") return 62;
         }
     }
+    if (const uint8_t m3d = micro3d_native::classify_method(cls, mm)) return m3d;
     return 0;
 }
 
@@ -4784,6 +5204,7 @@ static inline bool dispatch(uint8_t kind, Method* mm, const Value* a, Value& res
     if ((kind >= 22 && kind <= 39) || (kind >= 43 && kind <= 60)) return intrinsic_leaf_batch5(kind, mm, a, result);
     if (kind == 40 || kind == 41) return intrinsic_group_pick(kind, a, result);
     if (kind == 42) return intrinsic_animate(a[0].ref, a[1].i, result);
+    if (kind >= 70 && kind <= 73) return micro3d_native::dispatch(kind, a);
     switch (kind) {
         case 16: { NativeScope scope; return intrinsic_clear(a[0].ref, a[1].ref); }
         case 17: { NativeScope scope; return intrinsic_render_sprite(a[0].ref, a[1].ref, a[2].ref, a[3].i); }
@@ -4830,6 +5251,8 @@ static void report() {
              " flush_fb=" + std::to_string(stats.flush_fallbacks) +
              " morph_hits=" + std::to_string(stats.morph_hits) +
              " morph_blends=" + std::to_string(stats.morph_blends) +
+             " skin_hits=" + std::to_string(stats.skin_hits) +
+             " skin_blends=" + std::to_string(stats.skin_blends) +
              " raster_reuses=" + std::to_string(g_owned_raster_cache.reuses) +
              " raster_chunks=" + std::to_string(m3g_row240::m3g_half_fused::chunk_groups) +
              " raster_visits=" + std::to_string(m3g_row240::m3g_half_fused::chunk_visits) +

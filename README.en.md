@@ -2,7 +2,7 @@
 
 <img src="assets/icon.png" width="120" alt="Pi Java logo">
 
-Native PlayStation Vita port of the **Pi Java** J2ME / MIDP emulator, written in C++17 with a bundled 293-class Java runtime library (including JSR-184 M3G and MascotCapsule Micro3D v3).
+Native PlayStation Vita port of the **Pi Java** J2ME / MIDP emulator, written in C++17 with a bundled 337-class Java runtime library (including JSR-184 M3G and native C++/NEON/3-core SMP MascotCapsule Micro3D v3).
 
 - **Upstream Repository**: [https://github.com/incuryou/PiJava](https://github.com/incuryou/PiJava) (by **乔治的蛋**)
 - **AI-Assisted Port Notice**: The PlayStation Vita platform port, three-core Cortex-A9 SMP + ARMv7 NEON 3D software rasterizer optimizations, CI workflows, and porting/runtime documentation were developed with AI assistance.
@@ -16,7 +16,7 @@ See [README.md](README.md) (Chinese) for real UI screenshots, controls, director
 export VITASDK=/usr/local/vitasdk
 python3 -B tools/build.py --vita --vita-preflight
 python3 -B tools/build.py --vita --frozen-java
-python3 -B tools/vita_verify.py build/PiJava-Vita-v0.86.vpk --title-id PJAV00001
+python3 -B tools/vita_verify.py build/PiJava-Vita-v0.87.vpk --title-id PJAV00001
 ```
 
 ## License

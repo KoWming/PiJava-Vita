@@ -52,12 +52,18 @@ struct Shared {
     std::vector<int> pool; std::atomic<int> idle{0}; bool done = false; int n = p7::Pool::Workers;
     std::atomic<uint64_t> scanned{0};
 };
-inline bool try_mark(char* mark, int ref) { return __atomic_exchange_n(&mark[ref], char(1), __ATOMIC_RELAXED) == 0; }
+inline bool try_mark(char* mark, int ref) {
+    // Test-and-test-and-set avoids dirtying shared cache lines on already-marked slots.
+    if (__atomic_load_n(&mark[ref], __ATOMIC_RELAXED) != 0) return false;
+    return __atomic_exchange_n(&mark[ref], char(1), __ATOMIC_RELAXED) == 0;
+}
 
 // children(ref, push): pushes every child reference (bounds-checked by push). Runs on workers + main thread.
-template <class Children> inline void trace_worker(Shared& s, char* mark, size_t slots, Children children) {
+template <class Children> inline void trace_worker(Shared& s, char* mark, size_t slots, std::vector<int>& local, Children children) {
     P7_SCOPE(Gc);
-    std::vector<int> local; local.reserve(1024); uint64_t scanned = 0;
+    local.clear();
+    if (local.capacity() < 1024) local.reserve(1024);
+    uint64_t scanned = 0;
     auto push = [&](int c) { if (c > 0 && size_t(c) < slots && try_mark(mark, c)) local.push_back(c); };
     for (;;) {
         if (local.empty()) {

@@ -1,5 +1,16 @@
 // Java native API and host-service boundary; original Java call/exception contracts.
 // Included once by the runtime composition unit; not a standalone TU.
+static bool arraycopy_loaded_covariance(std::string_view from, std::string_view to) {
+    return arraycopy_covariance::proven(from, to, [](std::string_view src, std::string_view dst) {
+        const auto& index = VMS_CL(g_class_index);
+        const auto a = index.find(std::string(src));
+        const auto b = index.find(std::string(dst));
+        if (a == index.end() || b == index.end()) return false;
+        const auto& classes = VMS_CL(g_classes);
+        return classes[a->second].instance_fields >= 0 && classes[b->second].instance_fields >= 0 &&
+               class_assignable(a->second, b->second);
+    });
+}
 // R96: outermost native dispatch wall clock; nested calls do not double count.
 struct bridge_window_scope {
     int64_t started_us; bool outermost; bool inpaint; uintptr_t key;
@@ -461,6 +472,9 @@ static void call_native(Method* m, Frame& fr, const Frame* caller = nullptr) { P
         if(name=="_targetWidth" && m->desc=="(Ljavax/microedition/lcdui/Graphics;)I"){ret_i(micro3d_target_dimension(arg(0).ref,false));return;}
         if(name=="_targetHeight" && m->desc=="(Ljavax/microedition/lcdui/Graphics;)I"){ret_i(micro3d_target_dimension(arg(0).ref,true));return;}
         if(name=="_readTarget" && m->desc=="(Ljavax/microedition/lcdui/Graphics;[I)Z"){ret_i(micro3d_read_target(arg(0).ref,arg(1).ref));return;}
+        if(name=="_readTarget" && m->desc=="(Ljavax/microedition/lcdui/Graphics;[IIIII)Z"){
+            ret_i(micro3d_read_target(arg(0).ref,arg(1).ref,arg(2).i,arg(3).i,arg(4).i,arg(5).i));return;
+        }
         if(name=="_writeTarget" && m->desc=="(Ljavax/microedition/lcdui/Graphics;[IIIII)Z"){
             ret_i(micro3d_write_target(arg(0).ref,arg(1).ref,arg(2).i,arg(3).i,arg(4).i,arg(5).i));return;
         }
@@ -652,7 +666,8 @@ static void call_native(Method* m, Frame& fr, const Frame* caller = nullptr) { P
             int x=coord(arg(2).i,tx),y=coord(arg(3).i,ty);
             const MidpFont font=midp_font(self,true);
             const int anchor=arg(4).i;
-            apply_anchor(anchor&~64,x,y,text_width(text,font),font.height());
+            const int tw_str = (anchor & (1 | 8)) ? text_width(text, font) : 0;
+            apply_anchor(anchor&~64,x,y,tw_str,font.height());
             if(anchor&64)y=int_bits(uint32_t(y)-uint32_t(font.baseline()));
             note_text(text);draw_string(self,target,x,y,color,text);
         } else if(name=="drawRegion"||name=="drawImage") {
@@ -801,6 +816,15 @@ static void call_native(Method* m, Frame& fr, const Frame* caller = nullptr) { P
         } else die("native DirectGraphics." + name);
         return;
     }
+    if (native_match(NativeClassId::MediaEvent,"javax/microedition/media/PlayerEvent")) {
+        media_events::collect();
+        if(name=="nPrepare")media_events::room(size_t(arg(0).i));
+        else if(name=="nCancel")media_events::cancel(arg(0).ref);
+        else if(name=="nReserve" || name=="nPublish") {
+            if(media_events::room(1))media_events::enqueue(arg(0).ref);
+        } else die("native PlayerEvent."+name);
+        return;
+    }
     if (native_match(NativeClassId::C11,"javax/microedition/media/NativePlayer")) {
         int h = arg(0).i;
         if(name=="nExtendedAudio") { ret_i(audio_ffmpeg236::available()); }
@@ -811,23 +835,61 @@ static void call_native(Method* m, Frame& fr, const Frame* caller = nullptr) { P
             const auto& bytes = VMS_HEAP(g_heap)[array].elems;
             if (bytes.size() > 8 * 1024 * 1024) { ret_i(0); return; }
             std::vector<uint8_t> data(bytes.size());
-            for (size_t i=0;i<data.size();++i) data[i]=(uint8_t)bytes.get(i).i;
+            if (!data.empty()) {
+                if (const uint8_t* raw = bytes.read_bytes()) std::memcpy(data.data(), raw, data.size());
+                else for (size_t i = 0; i < data.size(); ++i) data[i] = (uint8_t)bytes.get(i).i;
+            }
             VMS_PLAT(g_audio).setDecoder(audio_ffmpeg236::decode);
             std::string error; int id=VMS_PLAT(g_audio).load(data,read_string(arg(1).ref),error);
-            if (!id) log_line("AUDIO decode rejected " + error);
-            else audio_event("load handle="+std::to_string(id)+" bytes="+std::to_string(data.size())+
+            static uint64_t p123_rejected=0,p123_tolerant=0;
+            if (!id) {
+                ++p123_rejected;
+                if (p123_rejected<=16 || (p123_rejected&(p123_rejected-1))==0)
+                    log_line("AUDIO decode rejected " + error + " n=" + std::to_string(p123_rejected) +
+                             " native_players=" + std::to_string(VMS_PLAT(g_audio).loadedPlayers()) +
+                             " native_bytes=" + std::to_string(VMS_PLAT(g_audio).retainedBytes()) + " retained_by_failure=0");
+            }
+            else if (VMS_PLAT(g_audio).lastLoadTolerant() && ++p123_tolerant<=32)
+                log_line("AUDIO midi_tolerant handle=" + std::to_string(id) + " n=" + std::to_string(p123_tolerant) + " strict=rejected tolerant=extra_or_alien_chunks");
+            if (id) audio_event("load handle="+std::to_string(id)+" bytes="+std::to_string(data.size())+
                  " format="+read_string(arg(1).ref)+" duration_us="+std::to_string(VMS_PLAT(g_audio).duration(id)));
             ret_i(id);
         } else if (name == "nStart") {
-            int old=VMS_PLAT(g_audio).state(h);bool ok=VMS_PLAT(g_audio).start(h);ret_i(ok);
+            const int player=arg(1).ref;
+            if(player)media_events::collect();
+            auto& mixer=VMS_PLAT(g_audio);
+            const bool transition=mixer.state(h)!=j2me_audio::Engine::Started;
+            const int snapshot=player&&transition?media_events::listeners(player):0;
+            if(player&&transition&&!media_events::room(1))return;
+            const bool ok=mixer.start(h);ret_i(ok);
             if(ok) audio_notify_activity();
-            if(ok && old!=j2me_audio::Engine::Started)audio_event("start handle="+std::to_string(h)+" media_us="+std::to_string(VMS_PLAT(g_audio).time(h)));
+            if(ok && transition){
+                const auto time=mixer.time(h);
+                if(player){media_events::set_state(player,j2me_audio::Engine::Started);media_events::publish(player,snapshot,"started",time);}
+                audio_event("start handle="+std::to_string(h)+" media_us="+std::to_string(time));
+            }
         } else if (name == "nStop") {
-            int old=VMS_PLAT(g_audio).state(h);bool ok=VMS_PLAT(g_audio).stop(h);ret_i(ok);
-            if(ok && old==j2me_audio::Engine::Started)audio_event("stop handle="+std::to_string(h)+" media_us="+std::to_string(VMS_PLAT(g_audio).time(h)));
+            const int player=arg(1).ref;
+            if(player)media_events::collect();
+            auto& mixer=VMS_PLAT(g_audio);
+            const bool transition=mixer.state(h)==j2me_audio::Engine::Started;
+            const int snapshot=player&&transition?media_events::listeners(player):0;
+            if(media_events::have_listeners(snapshot)&&!media_events::room(1))return;
+            const bool ok=mixer.stop(h);ret_i(ok);
+            if(ok && transition){
+                const auto time=mixer.time(h);
+                if(player){media_events::set_state(player,j2me_audio::Engine::Prefetched);media_events::publish(player,snapshot,"stopped",time);}
+                audio_event("stop handle="+std::to_string(h)+" media_us="+std::to_string(time));
+            }
         } else if (name == "nClose") {
+            const int player=arg(1).ref;
+            if(player)media_events::collect();
+            const int snapshot=player?media_events::listeners(player):0;
+            if(media_events::have_listeners(snapshot)&&!media_events::room(1))return;
             if(VMS_PLAT(g_audio).close(h))audio_event("close handle="+std::to_string(h));
+            if(player){media_events::set_state(player,j2me_audio::Engine::Closed);media_events::publish(player,snapshot,"closed",0,false);}
         } else if (name == "nSeek") {
+            media_events::collect();
             int64_t value=VMS_PLAT(g_audio).seek(h,arg(1).l);ret_l(value);
             audio_event("seek handle="+std::to_string(h)+" media_us="+std::to_string(value));
         }
@@ -909,7 +971,12 @@ static void call_native(Method* m, Frame& fr, const Frame* caller = nullptr) { P
             int array=arg(0).ref,offset=arg(1).i,length=arg(2).i;
             if(!array){throw_new("java/lang/NullPointerException","Nokia image bytes");return;}
             if(offset<0||length<0||uint64_t(offset)+uint64_t(length)>VMS_HEAP(g_heap)[array].elems.size()) {throw_new("java/lang/ArrayIndexOutOfBoundsException","Nokia image bytes");return;}
-            std::vector<uint8_t> bytes(length);for(int i=0;i<length;++i)bytes[i]=uint8_t(VMS_HEAP(g_heap)[array].elems.get(offset+i).i);
+            std::vector<uint8_t> bytes(length);
+            if (length > 0) {
+                const auto& elems = VMS_HEAP(g_heap)[array].elems;
+                if (const uint8_t* raw = elems.read_bytes()) std::memcpy(bytes.data(), raw + offset, size_t(length));
+                else for (int i = 0; i < length; ++i) bytes[i] = uint8_t(elems.get(offset + i).i);
+            }
             std::string error;if(!decode_image(bytes,rgb,alpha,w,h,error)){throw_new("java/lang/IllegalArgumentException",error);return;}
         } else {
             w=arg(0).i;h=arg(1).i;uint32_t color=uint32_t(arg(2).i);
@@ -946,7 +1013,11 @@ static void call_native(Method* m, Frame& fr, const Frame* caller = nullptr) { P
                 throw_new("java/lang/ArrayIndexOutOfBoundsException","image bytes range");return;
             }
             std::vector<uint8_t> bytes(len);
-            for(int i=0;i<len;++i)bytes[i]=uint8_t(VMS_HEAP(g_heap)[arr].elems.get(off+i).i);
+            if (len > 0) {
+                const auto& elems = VMS_HEAP(g_heap)[arr].elems;
+                if (const uint8_t* raw = elems.read_bytes()) std::memcpy(bytes.data(), raw + off, size_t(len));
+                else for (int i = 0; i < len; ++i) bytes[i] = uint8_t(elems.get(off + i).i);
+            }
             std::string err;
             if(!decode_image(bytes,rgb,alpha,w,h,err)){throw_new("java/lang/IllegalArgumentException",err);return;}
         } else {
@@ -968,10 +1039,20 @@ static void call_native(Method* m, Frame& fr, const Frame* caller = nullptr) { P
         if(count>e.size()){throw_new("java/lang/ArrayIndexOutOfBoundsException","RGB data length");return;}
         if(count>16777216){throw_new("java/lang/OutOfMemoryError","image too large");return;}
         bool process=arg(3).i!=0;
-        std::vector<uint8_t> rgb(size_t(count)*3,0),alpha(size_t(count),255);
-        for(size_t i=0;i<size_t(count);++i) {
-            uint32_t argb=uint32_t(e.get(i).i);alpha[i]=process?uint8_t(argb>>24):255;
-            rgb[i*3]=uint8_t(argb>>16);rgb[i*3+1]=uint8_t(argb>>8);rgb[i*3+2]=uint8_t(argb);
+        std::vector<uint8_t> rgb(size_t(count)*3,0),alpha;
+        if (const int32_t* raw = e.int_data()) {
+            m3g_buffer::argb_to_rgb(rgb.data(), reinterpret_cast<const uint8_t*>(raw), size_t(count));
+            if (process) {
+                alpha.resize(size_t(count));
+                for (size_t i = 0; i < size_t(count); ++i) alpha[i] = uint8_t(uint32_t(raw[i]) >> 24);
+            }
+        } else {
+            if (process) alpha.resize(size_t(count), 255);
+            for(size_t i=0;i<size_t(count);++i) {
+                uint32_t argb=uint32_t(e.get(i).i);
+                if (process) alpha[i]=uint8_t(argb>>24);
+                rgb[i*3]=uint8_t(argb>>16);rgb[i*3+1]=uint8_t(argb>>8);rgb[i*3+2]=uint8_t(argb);
+            }
         }
         install_image(m,std::move(rgb),std::move(alpha),w,h,fr);return;
     }
@@ -1121,6 +1202,8 @@ static void call_native(Method* m, Frame& fr, const Frame* caller = nullptr) { P
             }
             std::string built;
             for (int i = 0; i < len; ++i) utf8_append(built, VMS_HEAP(g_heap)[arr].elems.get(off + i).i & (chars ? 0xFFFF : 0xFF));
+            if (VMS_HEAP(g_heap)[self].indexed_key) ++VMS_NATIVE(g_index_key_epoch);
+            VMS_CL(g_literal_cache).positions.invalidate(self);
             VMS_HEAP(g_heap)[self].text = built;
             return;
         }
@@ -1135,6 +1218,8 @@ static void call_native(Method* m, Frame& fr, const Frame* caller = nullptr) { P
             if (!encoding) { throw_new("java/io/UnsupportedEncodingException", charset); return; }
             std::string built;
             append_encoded(built, VMS_HEAP(g_heap)[arr].elems, off, len, encoding);
+            if (VMS_HEAP(g_heap)[self].indexed_key) ++VMS_NATIVE(g_index_key_epoch);
+            VMS_CL(g_literal_cache).positions.invalidate(self);
             VMS_HEAP(g_heap)[self].text = built;
             return;
         }
@@ -1151,11 +1236,28 @@ static void call_native(Method* m, Frame& fr, const Frame* caller = nullptr) { P
             if (!bytes.empty()) std::memcpy(VMS_HEAP(g_heap)[array].elems.byte_data(), bytes.data(), bytes.size());
             ret_ref(array); return;
         }
-        const std::string& s = read_string(name == "valueOf" ? 0 : arg(0).ref);
-        if (name == "length") ret_i(utf8_len(s));
-        else if (name == "charAt") {
-            int i = arg(1).i;
-            int cp = i < 0 ? -1 : utf8_at(s, i);
+        const int self = name == "valueOf" ? 0 : arg(0).ref;
+        const std::string& s = read_string(self);
+        auto position_index = [&]() -> StringPositions::Entry* {
+            if (self <= 0 || size_t(self) >= VMS_HEAP(g_heap).size() ||
+                s.size() < StringPositions::min_bytes || s.size() > StringPositions::max_bytes ||
+                VMS_HEAP(g_heap)[self].cls != m->class_id || VMS_HEAP(g_heap)[self].is_array)
+                return nullptr;
+            return VMS_CL(g_literal_cache).positions.touch(resource_key_of(self), s.size());
+        };
+        if (name == "length") {
+            auto* pos = position_index();
+            ret_i(pos ? pos->length(s, utf8_len) : utf8_len(s));
+        } else if (name == "charAt") {
+            const int i = arg(1).i;
+            int cp = -1;
+            if (i >= 0 && size_t(i) < s.size()) {
+                auto* pos = i >= int(StringPositions::stride) ? position_index() : nullptr;
+                if (pos) {
+                    size_t at = pos->byte(s, i, utf8_next);
+                    cp = utf8_next(s, at);
+                } else cp = utf8_at(s, i);
+            }
             if (cp < 0) throw_new("java/lang/StringIndexOutOfBoundsException", "charAt");
             else ret_i(cp);
         } else if (name == "equals") {
@@ -1195,10 +1297,15 @@ static void call_native(Method* m, Frame& fr, const Frame* caller = nullptr) { P
             ret_i(found);
         }
         else if (name == "substring") {
-            int b = arg(1).i, chars = utf8_len(s);
+            auto* pos = position_index();
+            const int b = arg(1).i, chars = pos ? pos->length(s, utf8_len) : utf8_len(s);
             int e = m->desc.find("II") != std::string::npos ? arg(2).i : chars;
             if (b < 0 || e > chars || b > e) throw_new("java/lang/StringIndexOutOfBoundsException", "substring");
-            else ret_ref(make_string(s.substr(utf8_byte(s, b), utf8_byte(s, e) - utf8_byte(s, b))));
+            else {
+                const size_t begin = pos ? pos->byte(s, b, utf8_next) : utf8_byte(s, b);
+                const size_t end = pos ? pos->byte(s, e, utf8_next) : utf8_byte(s, e);
+                ret_ref(make_string(s.substr(begin, end - begin)));
+            }
         } else if (name == "trim") {
             size_t a = 0, b = s.size();
             while (a < b && (unsigned char)s[a] <= ' ') ++a;
@@ -1221,13 +1328,20 @@ static void call_native(Method* m, Frame& fr, const Frame* caller = nullptr) { P
         int self = arg(0).ref;
         if (name == "toString") ret_ref(make_string(VMS_HEAP(g_heap)[self].text));
         else if (name == "append") {
-            std::string add;
-            std::string params = m->desc.substr(0, m->desc.find(')'));
-            if (params == "(C") utf8_append(add, arg(1).i);
-            else if (params.find("String;") != std::string::npos) add = arg(1).ref ? read_string(arg(1).ref) : "null";
-            else if (params.find("I") != std::string::npos) add = std::to_string(arg(1).i);
-            else die("unexpected native append descriptor");
-            VMS_HEAP(g_heap)[self].text += add;
+            auto& dst = VMS_HEAP(g_heap)[self].text;
+            const std::string& desc = m->desc;
+            if (desc.size() >= 3 && desc[1] == 'C' && desc[2] == ')') {
+                utf8_append(dst, arg(1).i);
+            } else if (desc.size() >= 3 && desc[1] == 'I' && desc[2] == ')') {
+                char num[16];
+                const int len = std::snprintf(num, sizeof(num), "%d", arg(1).i);
+                if (len > 0) dst.append(num, size_t(len));
+            } else if (desc.find("String;") != std::string::npos) {
+                const int sref = arg(1).ref;
+                if (!sref) dst.append("null", 4);
+                else if (sref == self) { std::string dup = dst; dst += dup; }
+                else dst += VMS_HEAP(g_heap)[sref].text;
+            } else die("unexpected native append descriptor");
             ret_ref(self);
         } else if (name == "length") ret_i(utf8_len(VMS_HEAP(g_heap)[self].text));
         else if (name == "charAt") {
@@ -1284,9 +1398,21 @@ static void call_native(Method* m, Frame& fr, const Frame* caller = nullptr) { P
             ret_ref(self);
         } else die("native StringBuilder." + name);
         if (name == "append" || name == "insert" || name == "setLength") {
-            if (Field* f = find_field(m->class_id, "capacity", "I")) {
-                int old = VMS_HEAP(g_heap)[self].fields[f->slot].i, size = utf8_len(VMS_HEAP(g_heap)[self].text);
-                if (size > old) VMS_HEAP(g_heap)[self].fields[f->slot] = Value::of_i((int)std::max<int64_t>(size, std::min<int64_t>(INT32_MAX, (int64_t)old * 2 + 2)));
+            Class& sbc = VMS_CL(g_classes)[size_t(m->class_id)];
+            int cap_slot = sbc.sb_cap_slot;
+            if (cap_slot == -2) {
+                Field* f = find_field(m->class_id, "capacity", "I");
+                cap_slot = f ? f->slot : -1;
+                sbc.sb_cap_slot = cap_slot;
+            }
+            if (cap_slot >= 0) {
+                Obj& sobj = VMS_HEAP(g_heap)[self];
+                const int old = sobj.fields[size_t(cap_slot)].i;
+                // Every UTF-16 code unit encodes to >=1 UTF-8 byte, so byte size <= old implies utf8_len <= old.
+                if (old < 0 || sobj.text.size() > size_t(old)) {
+                    const int size = utf8_len(sobj.text);
+                    if (size > old) sobj.fields[size_t(cap_slot)] = Value::of_i((int)std::max<int64_t>(size, std::min<int64_t>(INT32_MAX, (int64_t)old * 2 + 2)));
+                }
             }
         }
         return;
@@ -1421,15 +1547,19 @@ static void call_native(Method* m, Frame& fr, const Frame* caller = nullptr) { P
             if (sp < 0 || dp < 0 || n < 0 || (size_t)sp > a.size() || (size_t)dp > b.size() || (size_t)n > a.size() - sp || (size_t)n > b.size() - dp) {
                 throw_new("java/lang/ArrayIndexOutOfBoundsException", "arraycopy bounds"); return;
             }
-            // Prove bulk reference compatibility without loading component classes:
-            // merely copying an empty or all-null array must not run <clinit>.
+            // Prove bulk reference compatibility using already-linked classes.
+            // Merely copying an empty or all-null array must not run <clinit>.
             if (n == 0) return;
-            if (!a.references() || sd == dd || dd == "[Ljava/lang/Object;") {
+            if (!a.references() || sd == dd || dd == "[Ljava/lang/Object;" ||
+                (n >= 8 && arraycopy_loaded_covariance(sd, dd))) {
                 if (!b.copy_from(a, sp, dp, n)) die("arraycopy storage mismatch");
-            } else for (int i = 0; i < n; ++i) {
-                Value value = a.get(sp + i);
-                if (!type_compatible(value.ref, component_type(dd))) { throw_new("java/lang/ArrayStoreException", "arraycopy element"); return; }
-                b.set(dp + i, value); // Java requires the valid prefix to remain copied.
+            } else {
+                const std::string want = component_type(dd);
+                for (int i = 0; i < n; ++i) {
+                    Value value = a.get(sp + i);
+                    if (!type_compatible(value.ref, want)) { throw_new("java/lang/ArrayStoreException", "arraycopy element"); return; }
+                    b.set(dp + i, value); // Java requires the valid prefix to remain copied.
+                }
             }
         } else die("native System." + name);
         return;

@@ -45,13 +45,19 @@ public:
         return true;
     }
 
-    std::size_t size() const { return length_; }
-    bool empty() const { return length_ == 0; }
-    bool references() const { return kind_ == 'R'; }
-    uint64_t reference_version() const { return reference_version_; }
-    size_t last_reference_write() const { return last_reference_write_; }
-    std::size_t payload_bytes() const { return bytes_.size(); }
-    std::size_t capacity_bytes() const { return bytes_.capacity(); }
+    std::size_t size() const noexcept { return length_; }
+    bool empty() const noexcept { return length_ == 0; }
+    bool references() const noexcept { return kind_ == 'R'; }
+    char kind() const noexcept { return kind_; }
+    uint8_t width() const noexcept { return width_; }
+    const uint8_t* raw_data() const noexcept { return bytes_.data(); }
+    uint8_t* raw_data_untracked() noexcept { return bytes_.data(); }
+    void stamp_content_version(uint64_t clock_val) noexcept { content_version_ = clock_val; }
+    void bump_ref_write(std::size_t idx) noexcept { ++reference_version_; last_reference_write_ = idx; }
+    uint64_t reference_version() const noexcept { return reference_version_; }
+    size_t last_reference_write() const noexcept { return last_reference_write_; }
+    std::size_t payload_bytes() const noexcept { return bytes_.size(); }
+    std::size_t capacity_bytes() const noexcept { return bytes_.capacity(); }
 
     // Bulk float access for [F arrays. Byte payloads are copied with memcpy so
     // unaligned storage stays defined; the fast matrix path uses this to avoid
@@ -134,6 +140,29 @@ public:
         publish_bulk_element_writes(count);
         return true;
     }
+    bool import_m3g_rgb_rect(const uint8_t* rgb, const uint8_t* alpha,
+                             std::size_t stride, std::size_t height,
+                             std::size_t top, std::size_t left,
+                             std::size_t rows, std::size_t columns) {
+        if (kind_ != 'I' || !stride || !height || stride > length_ / height ||
+            left > stride || columns > stride - left ||
+            top > height || rows > height - top) return false;
+        if (!rows || !columns) return true;
+        if (!rgb) return false;
+        std::size_t i = top * stride + left;
+        if (columns == stride) {
+            const std::size_t n = rows * stride;
+            if (alpha) m3g_buffer::rgb_to_argb<true>(bytes_.data() + 4 * i, rgb + 3 * i, alpha + i, n);
+            else m3g_buffer::rgb_to_argb<false>(bytes_.data() + 4 * i, rgb + 3 * i, nullptr, n);
+        } else {
+            for (std::size_t row = 0; row < rows; ++row, i += stride) {
+                if (alpha) m3g_buffer::rgb_to_argb<true>(bytes_.data() + 4 * i, rgb + 3 * i, alpha + i, columns);
+                else m3g_buffer::rgb_to_argb<false>(bytes_.data() + 4 * i, rgb + 3 * i, nullptr, columns);
+            }
+        }
+        publish_bulk_element_writes(rows * columns);
+        return true;
+    }
     bool export_m3g_rgb_prefix(uint8_t* rgb, std::size_t stride, std::size_t height,
                                std::size_t top, std::size_t left,
                                std::size_t rows, std::size_t columns) const {
@@ -168,14 +197,24 @@ public:
         const float32x4_t c1 = vld1q_f32(c1_arr);
         const float32x4_t c2 = vld1q_f32(c2_arr);
         const float32x4_t c3 = vld1q_f32(c3_arr);
-        for (std::size_t i = 0; i < length_; i += 4) {
-            float v[4], o[4];
-            std::memcpy(v, p + i * sizeof(float), sizeof(v));
-            float32x4_t acc = vaddq_f32(vmulq_n_f32(c0, v[0]), vmulq_n_f32(c1, v[1]));
-            acc = vaddq_f32(acc, vmulq_n_f32(c2, v[2]));
-            acc = vaddq_f32(acc, vmulq_n_f32(c3, v[3]));
-            vst1q_f32(o, acc);
-            std::memcpy(p + i * sizeof(float), o, sizeof(o));
+        if ((reinterpret_cast<std::uintptr_t>(p) & 3u) == 0u) {
+            float* fp = reinterpret_cast<float*>(p);
+            for (std::size_t i = 0; i < length_; i += 4) {
+                float32x4_t acc = vaddq_f32(vmulq_n_f32(c0, fp[i]), vmulq_n_f32(c1, fp[i + 1]));
+                acc = vaddq_f32(acc, vmulq_n_f32(c2, fp[i + 2]));
+                acc = vaddq_f32(acc, vmulq_n_f32(c3, fp[i + 3]));
+                vst1q_f32(fp + i, acc);
+            }
+        } else {
+            for (std::size_t i = 0; i < length_; i += 4) {
+                float v[4], o[4];
+                std::memcpy(v, p + i * sizeof(float), sizeof(v));
+                float32x4_t acc = vaddq_f32(vmulq_n_f32(c0, v[0]), vmulq_n_f32(c1, v[1]));
+                acc = vaddq_f32(acc, vmulq_n_f32(c2, v[2]));
+                acc = vaddq_f32(acc, vmulq_n_f32(c3, v[3]));
+                vst1q_f32(o, acc);
+                std::memcpy(p + i * sizeof(float), o, sizeof(o));
+            }
         }
 #else
         for (std::size_t i = 0; i < length_; i += 4) {
@@ -221,33 +260,38 @@ public:
         const float32x4_t c1 = vld1q_f32(c1_arr);
         const float32x4_t c2 = vld1q_f32(c2_arr);
         const float32x4_t c3 = vld1q_f32(c3_arr);
+        const bool dst_aligned = (reinterpret_cast<std::uintptr_t>(dst) & 3u) == 0u;
+        float* const dfp = dst_aligned ? reinterpret_cast<float*>(dst) : nullptr;
         if (src.kind_ == 'B') {
             for (std::size_t i = 0; i < count; ++i) {
                 const std::size_t s = i * std::size_t(dims);
                 const float x = float(static_cast<int8_t>(in[s]));
                 const float y = float(static_cast<int8_t>(in[s + 1]));
                 const float z = dims == 3 ? float(static_cast<int8_t>(in[s + 2])) : 0.0f;
-                float o[4];
                 float32x4_t acc = vaddq_f32(vmulq_n_f32(c0, x), vmulq_n_f32(c1, y));
                 acc = vaddq_f32(acc, vmulq_n_f32(c2, z));
                 acc = vaddq_f32(acc, c3);
-                vst1q_f32(o, acc);
-                std::memcpy(dst + i * 4 * sizeof(float), o, sizeof(o));
+                if (dfp) { vst1q_f32(dfp + i * 4u, acc); }
+                else { float o[4]; vst1q_f32(o, acc); std::memcpy(dst + i * 4 * sizeof(float), o, sizeof(o)); }
             }
         } else {
+            const bool src_aligned = (reinterpret_cast<std::uintptr_t>(in) & 1u) == 0u;
+            const int16_t* const sin = src_aligned ? reinterpret_cast<const int16_t*>(in) : nullptr;
             for (std::size_t i = 0; i < count; ++i) {
                 const std::size_t s = i * std::size_t(dims);
-                int16_t raw[3] = {0, 0, 0};
-                std::memcpy(raw, in + s * sizeof(int16_t), std::size_t(dims) * sizeof(int16_t));
-                const float x = float(raw[0]);
-                const float y = float(raw[1]);
-                const float z = dims == 3 ? float(raw[2]) : 0.0f;
-                float o[4];
+                float x, y, z;
+                if (sin) {
+                    x = float(sin[s]); y = float(sin[s + 1]); z = dims == 3 ? float(sin[s + 2]) : 0.0f;
+                } else {
+                    int16_t raw[3] = {0, 0, 0};
+                    std::memcpy(raw, in + s * sizeof(int16_t), std::size_t(dims) * sizeof(int16_t));
+                    x = float(raw[0]); y = float(raw[1]); z = dims == 3 ? float(raw[2]) : 0.0f;
+                }
                 float32x4_t acc = vaddq_f32(vmulq_n_f32(c0, x), vmulq_n_f32(c1, y));
                 acc = vaddq_f32(acc, vmulq_n_f32(c2, z));
                 acc = vaddq_f32(acc, c3);
-                vst1q_f32(o, acc);
-                std::memcpy(dst + i * 4 * sizeof(float), o, sizeof(o));
+                if (dfp) { vst1q_f32(dfp + i * 4u, acc); }
+                else { float o[4]; vst1q_f32(o, acc); std::memcpy(dst + i * 4 * sizeof(float), o, sizeof(o)); }
             }
         }
 #else
@@ -435,6 +479,11 @@ public:
     }
 
 private:
+    // Hot fields first so Obj's primary cache line covers bytes_/length_/width_/kind_.
+    std::vector<uint8_t> bytes_;
+    uint32_t length_ = 0;
+    uint8_t width_ = 0;
+    char kind_ = 0;
     uint64_t reference_version_ = 0;
     uint64_t layout_version_ = 0, content_version_ = 0;
     size_t last_reference_write_ = SIZE_MAX;
@@ -496,11 +545,6 @@ private:
         }
         return true;
     }
-
-    std::vector<uint8_t> bytes_;
-    uint32_t length_ = 0;
-    uint8_t width_ = 0;
-    char kind_ = 0;
 };
 
 #endif // J2ME_VM_ARRAY_STORAGE_H

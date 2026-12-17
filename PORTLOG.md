@@ -5,6 +5,21 @@
 
 ---
 
+## v0.87 (`APP_VER 00.87`) — 2026-12-17
+- **上游 `v0.2.130-R53-fit12` 三批特性完整同步（引导类库扩至 `337` 个 `.class`）**：
+  - 新增 `javax.microedition.io.file`（FileConnection）、`javax.microedition.pim`、`javax.microedition.pki`、`javax.microedition.sensor`、`CustomItem`、`BufferedInputStream`/`FilterInputStream`、JSR-82 蓝牙扩展、厂商背光/震动接口及规范 `PlayerEvent` 异步回调，保持 `J2S5`/`J2S6` 即时存档兼容与 `Canvas` 触屏钩子完整。
+  - 新增游戏内 **「修改数值」（Game Data Editor）** 内存检索与修改、**多 MIDlet 入口选择器**、硬件 **0°/90°/180°/270° 屏幕旋转**、规范 `Form`/`StringItem`/`ImageItem` 排版、`archive_crc32` 安全校验、容错 MIDI 解析与 `type_relation` / `lookup_switch` / `StringPositions` / `arraycopy_covariance` / `private_int_scratch` 等解释器与运行时增强。
+- **第 1 轮 — PS Vita GXM 3 槽环形纹理、无锁三核 SMP 与低抖动音频**：
+  - `vita_present::Presenter` 升级为 3 槽 GXM 纹理环，双缓冲 60 Hz 交换链下稳态帧上传实现零 `vita2d_wait_rendering_done()` GPU 栅栏等待；边界扩展像素改由缓存 RAM 直接写入，彻底消除未缓存 CDRAM 回读，并加固首次上传失败回滚路径的 fence-before-free 守卫。
+  - 新增无堆分配、无互斥锁的 `p7::Pool::parallel_3way()`（主核 + Core 1 / Core 2）并修复 Vita 核心 0 忙等空转；音频环形缓冲无锁化，帧统计指标对齐修正。
+- **第 2 轮 — VM 解释器、分页无搬移堆存储与并行 GC**：
+  - 引入 `PagedStore`（[paged_store.h](src/paged_store.h)）管理 `g_heap` 与 `g_classes`，消除扩容搬移；压缩 `ArrayStorage` 热字段、消除 `SmallValueVec<16>` 冗余初始化；`execute_fast_batch_threaded` 去除栈帧拷贝并严格控制体积至 `16.1 KiB` 完整驻留 Cortex-A9 32 KiB L1I 缓存；去除 `read_leaf` TLS 查询并加速流/加载/`StringBuilder`/ASCII 哈希内建；`P7GC` 采用 TTAS + 位图 + 3 核并行标记，显著缩短 GC 停顿。
+- **第 3 轮 — M3G 深度提速 & 全新 MascotCapsule Micro3D v3 原生 3 核 NEON 后端**：
+  - **M3G**：修复 `run_raster` 中 `sortZ` 排序反转缺陷并复用静态排序缓冲；预计算 `BaseTri` 边界与边缘方程、解锁 `TRUE_COLOR | OVERWRITE` 进入 3 核 NEON 光栅路径（保持 `alphaThreshold > 0` 回退）；新增 NEON 4 像素 `ALPHA` 混合、`run_half_mip_pot_general` 4 像素 NEON 尾部、无除法 O(1) `envelope_skip`、骨骼外循环 `skin_block`、NEON `multiply_core`/`morph_mesh_native`、原生 `skin_mesh_native`（SHA-256 校验 `SkinnedMesh$BoneData`）与 `FlushLightCache` 眼空间光源缓存。
+  - **Micro3D v3**：新增 SHA-256 校验的原生 C++/NEON/3 核 SMP 后端（[micro3d_native_intrinsics.h](src/micro3d_native_intrinsics.h)），完整覆盖 `flushPrimitives`（全部 8 种仿射三角形着色器 × 4 种混合模式、Colorkey、Toon、精灵/线段/点、环境贴图，8 行无锁分带 3 核并行）、`quickSort`、`processVertices`、`processLighting` 与 3 核帧缓冲读写，同时在渲染边界自动补喂音频，并支持通过 `ux0:data/PiJava/micro3d-native.reference.enable` 一键回退纯 Java 对照。
+- **第 4 轮 — 2D ARMv7 NEON 绘图器、字形缓存、显示滤镜向量化与 CI 回归**：
+  - `raster_region`、`rgb_fill` 与半透明 `fill_rect` 全面 ARMv7 NEON 向量化（整个目标文件累计生成 4,534 条 NEON 向量指令），`raster_primitives::line` 改为无除法增量 Bresenham，`draw_string` 增加水平预裁剪与左对齐免测宽，新增 256 项直映 CJK 与 `small12` 字形缓存；`vita_scanlinesdx` 升级 NEON 4 像素着色 + 3 核并行，全部 6 种显示滤镜采用 1D 查表消除每帧 61 万+次 64 位除法；新增 `tools/test_vita_perf_waves.py` 全链路比特一致与 ASan/UBSan 回归套件并接入 GitHub Actions CI。
+
 ## v0.86 (`APP_VER 00.86`) — 2026-12-07
 - **修复 PS Vita 存储剩余空间查询失效（部分游戏按 `确认` / `5键` 无法开启新游戏）**：`j2me_rms::free_bytes` 新增原生 `__vita__` 分支，彻底绕过 VitaSDK newlib `statvfs()` 漏返回 `0` 与每次调用泄漏 1 KiB `__realpath` 缓冲的缺陷；自动解析挂载分区前缀（默认 `ux0:`），优先调用 `sceIoDevctl(dev, 0x3001)` 获取精确剩余容量与簇大小，受限时自动回退至 `sceAppMgrGetDevInfo`，解决《宠物王国》系列、《九天仙梦》、《天下第一》等校验 `RecordStore.getSizeAvailable()` 的游戏无法进入新游戏的问题。
 - **修复 15 FPS 轮询型游戏触屏/短按吞键**：`vita_frontend::Keys::poll_latched` 为带后台工作线程的 `Canvas` / `FullCanvas` / `GameCanvas(false)` 游戏新增亚帧短按释放保护（最长 `90 ms` 或经历 `2` 个渲染帧回合后自动释放），长按松手 `0 ms` 即时释放，连续切键严格先释放旧键再触发新键，并保持 `GameCanvas.getKeyStates()` 物理按住位零延迟。

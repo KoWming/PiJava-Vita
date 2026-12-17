@@ -12,6 +12,7 @@ from test_vita_frontend import SDK
 from test_vita_lifecycle import function
 ROOT = Path(__file__).resolve().parents[1]
 PRELUDE = r'''
+#include <array>
 #include <cassert>
 #include <climits>
 #include <fstream>
@@ -20,6 +21,7 @@ PRELUDE = r'''
 #include <stdexcept>
 #include <sys/stat.h>
 #include "vita/ui_fps.h"
+#include "vita/ui_menu_partial.h"
 #include "vita/original_ui.h"
 #include "vita/vita_present.h"
 #include "vita/scanlinesdx.h"
@@ -31,16 +33,30 @@ PRELUDE = r'''
 #pragma GCC diagnostic pop
 #define VMS_PLAT(x) x
 #define VMS_RS(x) x
-namespace j2me_paths {std::string root;std::string join(const std::string& p){return root+"/"+p;}std::string asset(const std::string& p){return root+"/romfs/"+p;}}
+namespace j2me_paths {
+ std::string root;
+ std::string join(const std::string& p){return root+"/"+p;}
+ std::string asset(const std::string& p){return root+"/romfs/"+p;}
+ int root_entry_stat(const char* name){struct stat st{};return stat(join(name).c_str(),&st);}
+}
+namespace diag_probe { inline void phase_end(std::string&){} }
 std::vector<std::string> lines;void log_line(const std::string& line){lines.push_back(line);}
 void log_drain(){}namespace j2melog {void request_flush(){}}
 struct Realtime{bool reference=false;}g_vita_realtime;
 host_menu::Settings g_menu_settings;
 enum class Scene{Game,Library,Editor,LegacyImport};
 struct State {
- Scene scene=Scene::Game;bool in_game=false,ui_dirty=true,fps_dirty=false,ui_fps_enabled=true,scanlinesdx_enabled=true;
- std::vector<uint32_t> chrome,filtered;host_font::Font font;host_skin::Cache skin;
+ Scene scene=Scene::Game;bool in_game=false,ui_dirty=true,fps_dirty=false,ui_fps_enabled=true,scanlinesdx_enabled=true,ui_menu_partial_enabled=false,running=true,scrolling=false;
+ int target_screen_w=0,target_screen_h=0,active_view_w=240,active_view_h=320;
+ int64_t scroll_started=0;
+ std::vector<uint8_t> cropped_fb;
+ std::vector<uint32_t> chrome,filtered,bezel_cache;
+ bool bezel_cache_valid=false,bezel_cache_auto=false,bezel_cache_std_keys=false;
+ int bezel_cache_bezel=-1;
+ host_keymap::Bindings bezel_cache_bindings{};
+ host_font::Font font;host_skin::Cache skin;
  host_keymap::Config mapping;host_controller::Legends legends;vita_ui_fps::Cache fps_cache;
+ vita_ui_menu::Cache lib_cache;
  bool ui_fps_diagnostics=false;vita_ui_fps::Observer ui_fps_observer;
  vita_scanlinesdx::Plan scanlinesdx;vita_pipeline::Window pipeline;std::string fps="--";
 } s;
@@ -50,15 +66,18 @@ j2me_present_vita::Presenter g_presenter;VitaFrameDelivery g_vita_delivery;
 std::vector<uint8_t> g_fb;int g_screen_w=240,g_screen_h=320;bool g_fb_dirty=false;
 struct Stats{void add(int64_t,int64_t,int64_t,int64_t,int64_t){}} g_present_stats;
 int64_t tick=0;int64_t paint_clock_us(){return tick++;}
+int64_t monotonic_ms(){return 0;}
 int boundaries=0,full_composes=0;bool standard=true;
 void audio_refill_boundary(){++boundaries;}
 bool standard_game_keys(){return standard;}
 int advance(const std::string& text,int px){return s.font.measure(text,px).advance;}
 host_menu::Text text_callback(bool centered=false){return centered?host_menu::Text([](int x,int y,const std::string& text,uint32_t c,int px,int w){s.font.draw_centered(s.chrome.data(),1280,x,y,text,c,px,w);}):host_menu::Text([](int x,int y,const std::string& text,uint32_t c,int px,int w){s.font.draw(s.chrome.data(),1280,x,y,text,c,px,w);});}
-vita_frontend::Rect game_rect(){return {300,32,360,480};}
+vita_frontend::Rect active_game_rect(){return {300,32,360,480};}
+vita_ui_menu::Snapshot build_library_snapshot(int64_t){return {};}
+void draw_library_partial(const host_menu::LibraryPartial&,int64_t,bool){}
 void vita2d_start_drawing(){}void vita2d_end_drawing(){}void vita2d_swap_buffers(){}
 [[noreturn]] void die(const char* message){throw std::runtime_error(message);}
-void draw_ui(){
+void draw_ui(int64_t=-1){
  ++full_composes;s.fps_cache.invalidate();s.chrome.resize(1280*720);
  const auto text=text_callback(),center=text_callback(true);
  if(s.scene!=Scene::Game){std::fill(s.chrome.begin(),s.chrome.end(),0xff193743u);return;}
@@ -144,7 +163,7 @@ int main(int argc,char** argv){
  // All six real skins, bezel0, absent and malformed-size cached fallbacks.
  for(int mode=0;mode<3;++mode)for(int bezel=0;bezel<7;++bezel)for(bool keys:{false,true}){
   s.ui_fps_diagnostics=!(mode==0&&bezel==0&&!keys);
-  s.skin=host_skin::Cache{};g_menu_settings.bezel=bezel;standard=keys;
+  s.skin=host_skin::Cache{};s.bezel_cache_valid=false;g_menu_settings.bezel=bezel;standard=keys;
   if(mode){s.skin.select(bezel,[](const std::string&){},[&](const char*,host_skin::Pixels& p,std::string&){if(mode==2)p.assign(9,0x7f312849u);return mode==2;});}
   s.mapping.automatic=keys;s.mapping.bindings=host_keymap::empty_bindings();s.mapping.bindings[host_keymap::N5][0]=host_keymap::A;
   s.legends.invalidate();s.fps="--";g_menu_settings.show_fps=true;full();
@@ -163,10 +182,10 @@ int main(int argc,char** argv){
  s.ui_fps_enabled=false;change("13",false);assert(s.ui_fps_observer.partial_uploads==partial_before_reference);
  s.ui_fps_enabled=true;change("14",false);change("15");
  decline_next_stride=true;s.fps="18";s.fps_dirty=true;check(false,true);change("19"); // bad partial counted as one full, not two successes
- const auto before_failed=s.ui_fps_observer;decline_next_stride=2;s.fps="20";s.fps_dirty=true;bool failed_retry=false;
- try{present_frame();}catch(const std::runtime_error&){failed_retry=true;}
- assert(failed_retry&&s.fps_dirty&&s.ui_fps_observer.full_uploads==before_failed.full_uploads&&s.ui_fps_observer.partial_uploads==before_failed.partial_uploads&&s.ui_fps_observer.gpu_declines==before_failed.gpu_declines+1);
- check(false);
+ const auto before_failed=s.ui_fps_observer;decline_next_stride=2;s.fps="20";s.fps_dirty=true;
+ lines.clear();present_frame();
+ assert(!lines.empty()&&lines.back().find("ERROR Vita original UI texture upload failed")!=std::string::npos&&!s.fps_dirty&&s.ui_fps_observer.full_uploads==before_failed.full_uploads&&s.ui_fps_observer.partial_uploads==before_failed.partial_uploads&&s.ui_fps_observer.gpu_declines==before_failed.gpu_declines+1);
+ s.fps_dirty=true;check(false);
  const auto cumulative=s.ui_fps_observer.line();lines.clear();flush_log_periodically(9000000,true);
  assert(lines.back()==cumulative&&s.ui_fps_observer.line()==cumulative);
  lines.clear();flush_log_periodically(9000001);assert(lines.empty());flush_log_periodically(10000000,true);assert(lines.back()==cumulative);
@@ -174,12 +193,14 @@ int main(int argc,char** argv){
  s.ui_fps_diagnostics=false;lines.clear();flush_log_periodically(11000000,true);for(const auto& line:lines)assert(line.find("VITAUIFPSOBS ")!=0);assert(s.ui_fps_observer.line()==cumulative);s.ui_fps_diagnostics=true;
  const auto generation=g_presenter.ui_generation();g_presenter.shutdown();assert(textures.empty()&&g_presenter.ui_generation()==0);
  change("16",false);assert(g_presenter.ui_generation()!=generation);change("17");
- g_presenter.shutdown();fail_next_create=true;bool declined=false;
- try{change("18",false);}catch(const std::runtime_error&){declined=true;}
- assert(declined&&textures.empty()&&g_presenter.ui_generation()==0&&s.fps_dirty);check(false);change("19");
- g_presenter.shutdown();missing_next_data=true;declined=false;
- try{change("20",false);}catch(const std::runtime_error&){declined=true;}
- assert(declined&&g_presenter.ui_generation()==0&&s.fps_dirty);textures.back()->missing_data=false;check(false);change("21");
+ g_presenter.shutdown();fail_next_create=true;s.running=true;s.fps="18";s.fps_dirty=true;
+ present_frame();
+ assert(!s.running&&textures.empty()&&g_presenter.ui_generation()==0&&!s.fps_dirty);
+ s.running=true;s.fps_dirty=true;check(false);change("19");
+ g_presenter.shutdown();missing_next_data=true;s.running=true;s.fps="20";s.fps_dirty=true;
+ present_frame();
+ assert(!s.running&&textures.empty()&&g_presenter.ui_generation()==0&&!s.fps_dirty);
+ s.running=true;s.fps_dirty=true;check(false);change("21");
  // Exact same-value cached heartbeat neither writes nor fences/recomposes.
  const int before=fences,full_before=full_composes;const auto stored=textures.back()->storage;present_frame();assert(fences==before&&full_composes==full_before&&textures.back()->storage==stored);snapshot_all();
  g_presenter.shutdown();assert(textures.empty());std::cout<<"PASS full_frames="<<checks<<" partial_frames="<<partials<<" all_pixels=921600 padded_GPU=1 fence_before_write=1 hash="<<std::hex<<hash<<"\n";
@@ -188,12 +209,12 @@ int main(int argc,char** argv){
 
 def source():
     host=(ROOT/'src/vita/vita_host.inc').read_text()
-    draw=function(host,'static void draw_ui() {')
+    draw=function(host,'static void draw_ui(int64_t lib_scroll_ms=-1) {')
     game=draw[draw.index('        const int bezel='):]
     assert game.endswith('    }\n}')
     game=game[:-len('    }\n}')]
     # Preserve production Game composition and cache capture verbatim.
-    config=host[host.index('    struct stat ui_fps_reference{};'):host.index('    struct stat filter_reference{};')]
+    config=host[host.index('    s.ui_fps_enabled=j2me_paths::root_entry_stat('):host.index('    s.ui_menu_partial_enabled=')]
     present=function(host,'static void present_frame() {');flush=function(host,'static void flush_log_periodically(int64_t now,bool force=false) {')
     assert host.count('"ui-fps-diagnostics.enable"')==1 and 'stat(' not in present+flush
     return PRELUDE.replace('@GAME@',game).replace('@PRESENT@',present).replace('@FLUSH@',flush).replace('@CONFIG@',config)

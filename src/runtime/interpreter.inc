@@ -5,6 +5,30 @@
 // accounting. No Java semantics or opcode implementation is duplicated by hand.
 #include "../interpreter_fast.inc"
 #include "../flag_spin236.h"
+#include "lookup_switch.h"
+
+#if J2ME_OPT_FAST_DISPATCH && !defined(J2ME_P61_PROF)
+static int private_int_array(Frame& frame,const private_int_scratch::Plan& plan,bool fuse_initializer) {
+    int ref=frame.locals[plan.local].ref;
+    auto& heap=VMS_HEAP(g_heap);
+    const bool reuse=frame.int_scratch_site==plan.site && ref>0 && size_t(ref)<heap.size() &&
+        frame.int_scratch_ref==resource_key_of(ref) && heap[ref].array_desc=="[I" &&
+        heap[ref].elems.size()==size_t(plan.size);
+    if(!reuse) {
+        ref=alloc_array("[I",size_t(plan.size));
+        frame.int_scratch_site=plan.site;
+        frame.int_scratch_ref=resource_key_of(ref);
+    }
+    auto& array=VMS_HEAP(g_heap)[ref];
+    if(fuse_initializer) {
+        (void)array.elems.fill_primitive_preserving_versions(0,size_t(plan.size),Value::of_i(0));
+    } else if(reuse) {
+        // At the next safepoint this must already look like a new, zeroed array.
+        if(int32_t* p=array.elems.int_data()) std::memset(p,0,array.elems.payload_bytes());
+    }
+    return ref;
+}
+#endif
 
 template<bool ProfileMethods>
 static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE(5, entry);
@@ -31,26 +55,34 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             if (!VMS_EXEC(g_thrown) && !fr.stack.empty()) { result = fr.stack.back(); if (!st->empty()) st->back().stack.push_back(result); }
             return;
         }
-        Frame fr; fr.method = mth;
+        Frame& fr = st->emplace_back();
+        fr.method = mth;
         if (mth->flags & 0x0020) fr.sync_monitor = (mth->flags & 0x0008) ? class_object(VMS_CL(g_classes)[mth->class_id].name) : a[0].ref;
-        int lc = std::max<int>(mth->max_locals, an + 2);
-#if J2ME_OPT_FRAME_POOL
-        VMS_HEAP(g_frame_buffer_pool).acquire(fr.locals,size_t(lc));
-        VMS_HEAP(g_frame_buffer_pool).acquire(fr.stack,mth->max_stack > 0 ? mth->max_stack : 8);
-#else
-        fr.stack.reserve(mth->max_stack > 0 ? mth->max_stack : 8);
-#endif
-        fr.locals.assign(lc, Value{});
+        fr.entry_checked = (VMS_CL(g_classes)[mth->class_id].init_state == 2);
+        const int lc = std::max<int>(mth->max_locals, an + 2);
+        const int ms = mth->max_stack > 0 ? mth->max_stack : 8;
+        fr.locals.reserve(size_t(lc));
+        fr.stack.reserve(size_t(ms));
+        Value* const lptr = fr.locals.data();
         int slot = 0;
         for (int i = 0; i < an; ++i) {
-            if (slot < lc) fr.locals[slot] = a[i];
-            slot += a[i].is_long ? 2 : 1;
+            if (slot < lc) lptr[slot] = a[i];
+            if (a[i].is_long) {
+                if (slot + 1 < lc) lptr[slot + 1] = Value{};
+                slot += 2;
+            } else {
+                ++slot;
+            }
         }
-        st->push_back(std::move(fr));
+        for (int i = slot; i < lc; ++i) lptr[i] = Value{};
+        fr.locals.set_size_raw(size_t(lc));
     };
-    std::function<bool(int)> initialize = [&](int cid) -> bool {
+    auto initialize_slow = [&](int cid)
+#if defined(__GNUC__)
+        __attribute__((noinline))
+#endif
+        -> bool {
         Class& c=VMS_CL(g_classes)[cid];
-        if(c.init_state==2 || (c.init_state==1 && c.init_owner==&current_context())) return true;
         if(c.init_state==3) { throw_new("java/lang/NoClassDefFoundError",c.name+" initialization failed");return false; }
         if(c.init_state==1) {
             current_context().state=ThreadState::Initializing; current_context().init_wait=cid;
@@ -64,6 +96,11 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
         c.init_state=1;c.init_owner=&current_context();
         push_frame(cl,nullptr,0);st->back().init_class=cid;st->back().entry_checked=true;st->back().init_super_pending=true;
         return false;
+    };
+    auto initialize = [&](int cid) -> bool {
+        const Class& c=VMS_CL(g_classes)[cid];
+        if(c.init_state==2 || (c.init_state==1 && c.init_owner==&current_context())) return true;
+        return initialize_slow(cid);
     };
     if (entry) push_frame(entry, args.data(), (int)args.size());
     int r4_quantum=use_thread?1024:10000000;
@@ -96,7 +133,11 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
         if (use_thread && (guard & 15) == 0 && VMS_RS(g_paint_depth) == 0 && !r4::state.active &&
             paint_hotspots241::logic_enabled && paint_hotspots241::due(uint64_t(monotonic_ms())))
             paint_hotspots241::sample_worker(*st);
+#if defined(J2ME_HOST_VITA)
+        if (!r4::state.active && (guard > (VMS_EXEC(g_slice_ms) <= 4 ? 250000 : 1000000) || ((guard & 4095) == 0 && monotonic_ms() >= slice_deadline))) {
+#else
         if (!r4::state.active && (guard > (VMS_EXEC(g_slice_ms) <= 4 ? 250000 : 1000000) || ((guard & 1023) == 0 && monotonic_ms() >= slice_deadline))) {
+#endif
             city_sync_step(st->back(),st->size(),VMS_EXEC(g_fast_ops)+VMS_EXEC(g_slow_ops));
             guard = 0;
             VMS_EXEC(g_cuts)++;
@@ -137,14 +178,21 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
 #if J2ME_OPT_FAST_DISPATCH
         // Stop BEFORE the next original 1024-op clock check. No safepoint,
         // exception edge or Java call is hidden inside this batch.
+#if defined(J2ME_HOST_VITA)
+        const int remaining=r4::state.active?r4::state.available(use_thread,r4_quantum):std::min(4096-(guard&4095),
+            (VMS_EXEC(g_slice_ms)<=4?250000:1000000)-guard+1);
+#else
         const int remaining=r4::state.active?r4::state.available(use_thread,r4_quantum):std::min(1024-(guard&1023),
             (VMS_EXEC(g_slice_ms)<=4?250000:1000000)-guard+1);
+#endif
         // P6.2 T2: a compiled region has execute_fast_batch's exact contract (same budget, same stop points);
         // the op count it returns is charged to guard below, so slice length and game pacing are unchanged.
+#if J2ME_ENABLE_JIT
         if constexpr(!ProfileMethods) if((!r4::state.active||r4::state.cfg.profile=="optimized-v1") && VMS_NATIVE(g_native_jit).enabled && !jitr_skipped(fr)) {   // P6.8: retired pcs skip the table lookup
             const int compiled=jit_region_try(fr,remaining);
             if(compiled){guard+=compiled-1;if(r4::state.active){r4::state.charge(compiled,use_thread);r4_quantum-=compiled;r4::state.jit_ops+=compiled;}continue;}
         }
+#endif
         const int fast=(!r4::state.active||r4::state.cfg.profile=="optimized-v1")?execute_fast_batch(fr,remaining):0;
         if(fast) {
             guard+=fast-1;
@@ -242,9 +290,9 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                 underflow_log("invoke", fr, n, ucn + "." + umn + udesc);
                 die("invoke underflow " + owner.name + "." + fr.method->name + " argc=" + std::to_string(argc));
             }
-            Value tmp[16];
+            alignas(Value) unsigned char tmp_raw[16 * sizeof(Value)];
             std::vector<Value> extra;
-            Value* a = tmp;
+            Value* a = reinterpret_cast<Value*>(tmp_raw);
             if (n > 16) { extra.resize(n); a = extra.data(); }
             for (int i = n - 1; i >= 0; --i) a[i] = pop();
             if (!is_static && a[0].ref <= 0) {
@@ -318,6 +366,7 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                     }
                 }
 #endif
+#if J2ME_ENABLE_JIT
                 if(is_static&&VMS_NATIVE(g_native_jit).enabled&&(!r4::state.active||r4::state.cfg.profile=="optimized-v1")){
                     const unsigned budget=r4::state.active?unsigned(r4::state.available(use_thread,r4_quantum)):unsigned(std::max(0,std::min(1023-(guard&1023),
                         (VMS_EXEC(g_slice_ms)<=4?250000:1000000)-guard)));
@@ -326,6 +375,7 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                         guard+=int(executed);if(r4::state.active){r4::state.charge(executed,use_thread);r4_quantum-=int(executed);r4::state.jit_ops+=executed;}push(compiled_result);return;
                     }
                 }
+#endif
             }
             if(mm->native && VMS_CL(g_classes)[mm->class_id].name=="java/lang/Class") {
                 if(mm->name=="forName") {
@@ -399,7 +449,7 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                         // long native paint bursts. audio_refill_boundary() is idempotent,
                         // reentrancy-guarded, and already skips reference/r4/paused paths.
 #if defined(J2ME_HOST_VITA)
-                        if (site.intrinsic == 19 && m3g_batch4::audio_pump_after_submesh) {
+                        if ((site.intrinsic == 19 || site.intrinsic == 70) && m3g_batch4::audio_pump_after_submesh) {
                             audio_refill_boundary();
                             ++m3g_batch4::audio_m3g_pumps;
                         }
@@ -751,28 +801,21 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
         case 166: { int off = s16(); int b = pop().ref, a = pop().ref; if (a != b) branch(off); break; }
         case 167: branch(s16()); break;
         case 170: {
-            int base = fr.op_pc, index = base + 1; while (index % 4) ++index;
-            fr.pc = index;
-            int def = (int)ru32(&code[fr.pc]); fr.pc += 4;
-            int low = (int)ru32(&code[fr.pc]); fr.pc += 4;
-            int high = (int)ru32(&code[fr.pc]); fr.pc += 4;
-            int key = pop().i, off = def;
-            if (key >= low && key <= high) off = (int)ru32(&code[fr.pc + (key - low) * 4]);
-            fr.pc = base + off;
+            const int target = table_switch_target(code.data(), code.size(), fr.op_pc, pop().i);
+            if (target < 0) die("bad tableswitch");
+            fr.pc = target;
             break;
         }
         case 171: {
-            int base = fr.op_pc, index = base + 1; while (index % 4) ++index;
-            fr.pc = index;
-            int def = (int)ru32(&code[fr.pc]); fr.pc += 4;
-            int np = (int)ru32(&code[fr.pc]); fr.pc += 4;
-            int key = pop().i, off = def;
-            for (int i = 0; i < np; ++i) {
-                int m = (int)ru32(&code[fr.pc]); fr.pc += 4;
-                int o = (int)ru32(&code[fr.pc]); fr.pc += 4;
-                if (m == key) { off = o; break; }
-            }
-            fr.pc = base + off;
+            const size_t header = (size_t(fr.op_pc) + 4) & ~size_t(3);
+            if (header > code.size() || code.size() - header < 8) die("truncated lookupswitch");
+            const int def = int32_t(ru32(code.data() + header));
+            const int np = int32_t(ru32(code.data() + header + 4));
+            if (np < 0 || size_t(np) > (code.size() - header - 8) / 8) die("bad lookupswitch pairs");
+            const int off = lookup_switch_offset(code.data() + header + 8, np, pop().i, def, fr.method->quick[fr.op_pc].a);
+            const int64_t target = int64_t(fr.op_pc) + off;
+            if (target < 0 || target >= int64_t(code.size())) die("bad lookupswitch target");
+            fr.pc = int(target);
             break;
         }
         case 172: case 173: case 174: case 175: case 176: p1_snapshot(current_context(),st->back(),st->size()); result = pop(); complete_class_initialization(st->back(),true); release_frame_monitor(st->back()); st->pop_back(); if (st->empty()) return result; st->back().stack.push_back(result); break;
@@ -843,6 +886,28 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             if (op == 189) { desc = cp_class(owner, u16()); desc = desc[0] == '[' ? "[" + desc : "[L" + desc + ";"; }
             else { int atype = u8(); const char* types = "ZCFDBSIJ"; if (atype < 4 || atype > 11) die("invalid newarray type"); desc = std::string("[") + types[atype - 4]; }
             if (n < 0) { throw_new("java/lang/NegativeArraySizeException", "newarray"); break; }
+#if J2ME_OPT_FAST_DISPATCH && !defined(J2ME_P61_PROF)
+            if(!ProfileMethods&&!r4::state.active&&op==188&&desc=="[I"&&n>0&&n<=32&&
+               size_t(fr.pc)<code.size()&&code[fr.pc]==89&&fr.method->handlers.empty()) {
+                auto& sites=fr.method->int_scratch_sites;
+                auto it=std::find_if(sites.begin(),sites.end(),[&](const auto& p){return p.site==fr.op_pc;});
+                if(it==sites.end()&&sites.size()<8) {
+                    private_int_scratch::Plan p;p.site=fr.op_pc;
+                    private_int_scratch::prove(code,fr.op_pc,fr.method->max_locals,p);
+                    sites.push_back(p);it=sites.end()-1;
+                }
+                if(it!=sites.end()&&it->size==n&&size_t(it->local)<fr.locals.size()&&
+                   fr.stack.size()+4<=fr.method->max_stack) {
+                    const int cur_rem=std::min(1024-(guard&1023),(VMS_EXEC(g_slice_ms)<=4?250000:1000000)-guard+1);
+                    const bool fuse_initializer=cur_rem>it->extra_ops();
+                    const auto array=Value::of_ref(private_int_array(fr,*it,fuse_initializer));
+                    if(!fuse_initializer){push(array);break;}
+                    fr.locals[it->local]=array;
+                    fr.op_pc=it->store_pc;fr.pc=it->end;
+                    guard+=it->extra_ops();VMS_EXEC(g_fast_ops)+=uint64_t(it->extra_ops());break;
+                }
+            }
+#endif
             int ref = alloc_array(desc, (size_t)n);
             push(Value::of_ref(ref));
             break;
@@ -863,7 +928,7 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                     throw_new("java/lang/ClassCastException", cname);
                 } else if (!cname.empty() && cname[0] != '[') {
                     auto it = VMS_CL(g_class_index).find(cname);
-                    if (it != VMS_CL(g_class_index).end() && !(VMS_CL(g_classes)[it->second].flags & 0x0200)) {
+                    if (it != VMS_CL(g_class_index).end()) {
                         auto& site = fr.method->quick[fr.op_pc];
                         site.kind = 5;
                         site.a = it->second;
@@ -879,7 +944,7 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             const bool ok = ref && type_compatible(ref, cname);
             if (!cname.empty() && cname[0] != '[') {
                 auto it = VMS_CL(g_class_index).find(cname);
-                if (it != VMS_CL(g_class_index).end() && !(VMS_CL(g_classes)[it->second].flags & 0x0200)) {
+                if (it != VMS_CL(g_class_index).end()) {
                     auto& site = fr.method->quick[fr.op_pc];
                     site.kind = 5;
                     site.a = it->second;

@@ -54,6 +54,9 @@ static bool library_scalar_key(int ref,j2me_runtime::ScalarKey& key){
     key.kind=c.trusted_library;key.value=c.trusted_library==LibLong?uint64_t(value.l):uint32_t(value.i);
     o.indexed_key=true;return true;
 }
+#if defined(__GNUC__)
+[[gnu::noinline]]
+#endif
 static bool library_intrinsic_dispatch(int kind,const Method* method,Value* args,Value& result){
 #if J2ME_OPT_LIBRARY_INDEX
     const int self=args[0].ref;

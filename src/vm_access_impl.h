@@ -105,7 +105,7 @@ static inline uint64_t& natives_g_index_key_epoch() noexcept { return J2ME_VMS_R
 static inline uint64_t& natives_g_library_leaf_calls() noexcept { return J2ME_VMS_ROUTE(natives, g_library_leaf_calls); }
 static inline std::unordered_map<std::string, std::vector<uint8_t>>& classes_g_jar_files() noexcept { return J2ME_VMS_ROUTE(classes, g_jar_files); }
 static inline std::unordered_map<std::string, std::string>& classes_g_props() noexcept { return J2ME_VMS_ROUTE(classes, g_props); }
-static inline std::deque<Class>& classes_g_classes() noexcept { return J2ME_VMS_ROUTE(classes, g_classes); }
+static inline ClassStore& classes_g_classes() noexcept { return J2ME_VMS_ROUTE(classes, g_classes); }
 static inline std::unordered_map<std::string, int>& classes_g_class_index() noexcept { return J2ME_VMS_ROUTE(classes, g_class_index); }
 static inline std::vector<std::string>& classes_g_classpath() noexcept { return J2ME_VMS_ROUTE(classes, g_classpath); }
 static inline std::unordered_map<std::string, int>& classes_g_class_objects() noexcept { return J2ME_VMS_ROUTE(classes, g_class_objects); }
@@ -120,7 +120,7 @@ static inline uint64_t& heap_g_array_payload_peak() noexcept { return J2ME_VMS_R
 static inline uint64_t& heap_g_gc_array_refs_scanned() noexcept { return J2ME_VMS_ROUTE(heap, g_gc_array_refs_scanned); }
 static inline uint64_t& heap_g_gc_cycles() noexcept { return J2ME_VMS_ROUTE(heap, g_gc_cycles); }
 static inline int& heap_g_gc_last_live() noexcept { return J2ME_VMS_ROUTE(heap, g_gc_last_live); }
-static inline std::deque<Obj>& heap_g_heap() noexcept { return J2ME_VMS_ROUTE(heap, g_heap); }
+static inline HeapStore& heap_g_heap() noexcept { return J2ME_VMS_ROUTE(heap, g_heap); }
 static inline std::vector<int>& heap_g_free() noexcept { return J2ME_VMS_ROUTE(heap, g_free); }
 static inline std::vector<std::pair<std::vector<Frame>*, JavaThreadContext*>>& heap_g_root_stacks() noexcept { return J2ME_VMS_ROUTE(heap, g_root_stacks); }
 static inline FrameBufferPool<Value>& heap_g_frame_buffer_pool() noexcept { return J2ME_VMS_ROUTE(heap, g_frame_buffer_pool); }

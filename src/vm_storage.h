@@ -32,7 +32,7 @@ namespace j2me_vmstate {
 struct ClassLoaderStorage {
     std::unordered_map<std::string, std::vector<uint8_t>> g_jar_files;  // was src/j2mevm.cpp:157
     std::unordered_map<std::string, std::string> g_props;               // was src/j2mevm.cpp:158
-    std::deque<Class> g_classes;                                        // was src/j2mevm.cpp:179
+    ClassStore g_classes;                                               // was src/j2mevm.cpp:179
     std::unordered_map<std::string, int> g_class_index;                 // was src/j2mevm.cpp:182
     std::vector<std::string> g_classpath;                               // was src/j2mevm.cpp:183
     std::unordered_map<std::string, int> g_class_objects;               // was src/j2mevm.cpp:219
@@ -52,7 +52,7 @@ struct HeapStorage {
     uint64_t g_gc_array_refs_scanned = 0;                    // was src/j2mevm.cpp:153
     uint64_t g_gc_cycles = 0;                                // was src/j2mevm.cpp:153
     int g_gc_last_live = 0;                                  // Batch 3: live object count after last GC (not serialized)
-    std::deque<Obj> g_heap = std::deque<Obj>(1);             // was src/j2mevm.cpp:180 (slot 0 = null)
+    HeapStore g_heap = HeapStore(1);                         // was src/j2mevm.cpp:180 (slot 0 = null)
     std::vector<int> g_free;                                 // was src/j2mevm.cpp:181
     std::vector<std::pair<std::vector<Frame>*, JavaThreadContext*>> g_root_stacks;  // was src/j2mevm.cpp:220
     FrameBufferPool<Value> g_frame_buffer_pool;              // was src/runtime/object_model.inc:59

@@ -53,12 +53,11 @@ inline uint32_t source_over(uint32_t source,uint32_t destination,bool alpha) {
     unsigned a=alpha ? source>>24 : 255;
     if(a==255) return source&0xffffff;
     if(!a) return destination&0xffffff;
-    uint32_t rgb=0;
-    for(int shift=0;shift<=16;shift+=8) {
-        unsigned value=((source>>shift)&255)*a+((destination>>shift)&255)*(255-a);
-        rgb|=(value/255)<<shift;
-    }
-    return rgb;
+    const unsigned inv=255u-a;
+    const unsigned r=((source>>16)&255u)*a+((destination>>16)&255u)*inv;
+    const unsigned g=((source>>8)&255u)*a+((destination>>8)&255u)*inv;
+    const unsigned b=(source&255u)*a+(destination&255u)*inv;
+    return (((r+1u+(r>>8))>>8)<<16)|(((g+1u+(g>>8))>>8)<<8)|((b+1u+(b>>8))>>8);
 }
 template<class Predicate> inline void shape(Surface& s,int64_t x,int64_t y,int64_t w,int64_t h,
                                             uint32_t color,Predicate contains,bool outline,bool dotted=false) {
@@ -142,9 +141,32 @@ inline void line(Surface& s,int64_t x0,int64_t y0,int64_t x1,int64_t y1,uint32_t
     int64_t low=swap?b.top:b.left,high=swap?b.bottom:b.right;
     int64_t begin=std::max(int64_t(0),sx>0?low-x0:x0-high+1);
     int64_t end=std::min(dx,sx>0?high-1-x0:x0-low);
+    if(begin>end) return;
+    if(dx==0) {
+        for(int64_t i=begin;i<=end;++i) {
+            int64_t xx=x0+sx*i;
+            if(!dotted||!(i&1)) {if(swap)s.put(y0,xx,color);else s.put(xx,y0,color);}
+        }
+        return;
+    }
+    // Wave 4: division-free incremental Bresenham after one closed-form clipped start
+    // (100% bit-exact with (i*dy + dx/2) / dx whenever begin*dy + dx/2 fits uint64_t).
+    if(uint64_t(dx)<=0x7fffffffULL && uint64_t(begin)<=0x7fffffffULL) {
+        const uint64_t udx=uint64_t(dx), udy=uint64_t(dy);
+        const uint64_t num=uint64_t(begin)*udy+(udx>>1);
+        uint64_t minor=num/udx;
+        uint64_t rem=num-minor*udx;
+        int64_t xx=x0+sx*begin, yy=y0+sy*int64_t(minor);
+        for(int64_t i=begin;i<=end;++i,xx+=sx) {
+            if(!dotted||!(i&1)) {if(swap)s.put(yy,xx,color);else s.put(xx,yy,color);}
+            rem+=udy;
+            if(rem>=udx) { rem-=udx; yy+=sy; }
+        }
+        return;
+    }
     for(int64_t i=begin;i<=end;++i) {
         // Unsigned arithmetic accommodates full-range Java coordinates.
-        uint64_t minor=dx ? (uint64_t(i)*uint64_t(dy)+uint64_t(dx/2))/uint64_t(dx):0;
+        uint64_t minor=(uint64_t(i)*uint64_t(dy)+uint64_t(dx/2))/uint64_t(dx);
         int64_t xx=x0+sx*i,yy=y0+sy*int64_t(minor);
         if(!dotted||!(i&1)) {if(swap)s.put(yy,xx,color);else s.put(xx,yy,color);}
     }

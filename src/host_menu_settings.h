@@ -70,11 +70,12 @@ inline bool read_settings_file(const std::string& path, Settings& out, bool& mis
     display_filter::Filter filter=display_filter::Filter::Original;
     int order=0;
     int scale=0;
+    int rotation=0;
     if(!extra.empty()){
         if(legacy)return false;
         size_t pos=0;int keys=0;
         while(pos<extra.size()){
-            if(++keys>4)return false;
+            if(++keys>6)return false;
             const size_t end=extra.find('\n',pos);
             if(end==std::string::npos)return false;
             const std::string line=extra.substr(pos,end-pos);
@@ -95,6 +96,8 @@ inline bool read_settings_file(const std::string& path, Settings& out, bool& mis
                 if(number<order_count)order=number;
             } else if(key=="scale"&&v3){
                 if(number<scale_count)scale=number;
+            } else if(key=="rotation"&&v3){
+                if(number<rotation_count)rotation=number;
             } else if(!v3){
                 return false;
             }
@@ -108,6 +111,7 @@ inline bool read_settings_file(const std::string& path, Settings& out, bool& mis
     loaded.filter = filter;
     loaded.order = order;
     loaded.scale = scale;
+    loaded.rotation = rotation;
     out = loaded;
     return true;
 }
@@ -183,13 +187,15 @@ inline bool save_settings(const std::string& path, const Settings& settings) {
     if (settings.bezel < 0 || settings.bezel >= bezel_count || !display_filter::valid(settings.filter)) return false;
     const int order = (settings.order >= 0 && settings.order < order_count) ? settings.order : 0;
     const int scale = (settings.scale >= 0 && settings.scale < scale_count) ? settings.scale : 0;
-    const bool use_v3 = (order != 0 || scale != 0);
+    const int rotation = (settings.rotation >= 0 && settings.rotation < rotation_count) ? settings.rotation : 0;
+    const bool use_v3 = (order != 0 || scale != 0 || rotation != 0);
     std::string record = (use_v3 ? "J2ME_MENU 3\nbezel=" : "J2ME_MENU 2\nbezel=") +
         std::to_string(settings.bezel) + "\nshow_fps=" +
         (settings.show_fps ? "1\n" : "0\n");
     if(settings.filter!=display_filter::Filter::Original)record+="filter="+std::to_string(int(settings.filter))+"\n";
     if(order)record+="order="+std::to_string(order)+"\n";
     if(scale)record+="scale="+std::to_string(scale)+"\n";
+    if(rotation)record+="rotation="+std::to_string(rotation)+"\n";
     return save_record(path, record);
 }
 

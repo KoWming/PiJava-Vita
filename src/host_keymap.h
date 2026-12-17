@@ -146,7 +146,7 @@ inline bool commit(const std::string& path,Store& s,const std::string& id,const 
     s=std::move(next);return true;
 }
 enum class Phase { Phone, Slot, Choice };
-enum class Page { SaveExit, Keymap };
+enum class Page { SaveExit, Keymap, Data };
 enum class Pending { None, Delete, Exit };
 struct ChoiceRepeat {
     int direction=0;int64_t next=0;
@@ -159,7 +159,7 @@ struct ChoiceRepeat {
     }
 };
 struct Editor {
-    bool open=false,global=false,standard=false,was_paused=false,note_error=false;
+    bool open=false,global=false,standard=false,was_paused=false,note_error=false,has_data_tab=false;
     int phone=N5,slot=0,choice=0;
     Phase phase=Phase::Phone;
     Page page=Page::SaveExit;
@@ -193,7 +193,11 @@ inline Result act(Editor& e,Action a) {
     if(a!=Action::Up&&a!=Action::Down&&a!=Action::Left&&a!=Action::Right)e.choice_repeat.reset();
     if(a==Action::Close)return Result::Close;
     if(a==Action::PreviousPage || a==Action::NextPage) {
-        if(e.pending==Pending::None)e.page=e.page==Page::SaveExit?Page::Keymap:Page::SaveExit;
+        if(e.pending==Pending::None) {
+            if(!e.has_data_tab) e.page=e.page==Page::SaveExit?Page::Keymap:Page::SaveExit;
+            else if(a==Action::NextPage) e.page=e.page==Page::SaveExit?Page::Keymap:e.page==Page::Keymap?Page::Data:Page::SaveExit;
+            else e.page=e.page==Page::SaveExit?Page::Data:e.page==Page::Data?Page::Keymap:Page::SaveExit;
+        }
         return Result::None;
     }
     if(e.page==Page::SaveExit) {

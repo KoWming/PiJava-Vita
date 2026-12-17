@@ -108,6 +108,11 @@ inline void render(uint32_t* f,size_t pitch,const Editor& e,
         const int save_width=host_menu::text_advance(save_tab,29),map_width=host_menu::text_advance(map_tab,29);
         center(49+save_width/2,42,save_tab,saves?ink:muted,29,save_width);
         center(267+map_width/2,42,map_tab,saves?muted:ink,29,map_width);
+        if(e.has_data_tab) {
+            const std::string data_tab="内存修改";
+            const int data_width=host_menu::text_advance(data_tab,29);
+            center(513+data_width/2,42,data_tab,muted,29,data_width);
+        }
     }
     if(platform.draw_prompt&&platform.draw_prompt(nullptr,0,0,0,"L",26)>0) {
         platform.draw_prompt(f,pitch,1070,42,"L",26);

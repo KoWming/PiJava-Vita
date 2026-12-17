@@ -5,9 +5,17 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace raster_region {
 struct Clip { bool on = false; int x = 0, y = 0, w = 0, h = 0; };
+
+// Exact integer division by 255 for all v in [0, 65025] (zero software divides).
+static inline uint8_t div255_exact(unsigned v) noexcept {
+    return uint8_t((v + 1u + (v >> 8)) >> 8);
+}
 
 // Clip in source traversal coordinates so self-blits keep their original read/write
 // order. All rectangle arithmetic is widened before addition/subtraction.
@@ -31,27 +39,96 @@ inline void pixels(const std::vector<uint8_t>& src, const std::vector<uint8_t>& 
         int64_t di = ((int64_t(dy) + oy) * dw + int64_t(dx) + ox) * 3;
         size_t ai = si / 3;
         if constexpr (Transform == 0 && Alpha) {
-            for (int64_t xx = xx0; xx < xx1; ) {
-                unsigned a = alpha[ai];
-                if (a == 0) { ++xx; si += 3; ++ai; di += 3; continue; }
-                if (a != 255) {
-                    for (int channel = 0; channel < 3; ++channel) {
-                        unsigned value = src[si + channel] * a + dst[size_t(di) + channel] * (255 - a);
-                        dst[size_t(di) + channel] = uint8_t(value / 255);
+            const uint8_t* __restrict__ sp = src.data() + si;
+            const uint8_t* __restrict__ ap = alpha.data() + ai;
+            uint8_t* __restrict__ dp = dst.data() + size_t(di);
+            int64_t xx = xx0;
+#if defined(__ARM_NEON)
+            if (&src != &dst) {
+                const uint8x8_t v255_8 = vdup_n_u8(255);
+                const uint8x8_t v0_8 = vdup_n_u8(0);
+                const uint16x8_t v1_16 = vdupq_n_u16(1);
+                while (xx + 16 <= xx1) {
+                    const uint8x16_t va = vld1q_u8(ap);
+                    const uint64x2_t va64 = vreinterpretq_u64_u8(va);
+                    if ((vgetq_lane_u64(va64, 0) | vgetq_lane_u64(va64, 1)) == 0u) {
+                        xx += 16; ap += 16; sp += 48; dp += 48; continue;
                     }
-                    ++xx; si += 3; ++ai; di += 3; continue;
+                    if ((vgetq_lane_u64(va64, 0) & vgetq_lane_u64(va64, 1)) == ~uint64_t(0)) {
+                        std::memcpy(dp, sp, 48);
+                        xx += 16; ap += 16; sp += 48; dp += 48; continue;
+                    }
+                    for (int h8 = 0; h8 < 2; ++h8) {
+                        const uint8x8_t a8 = h8 == 0 ? vget_low_u8(va) : vget_high_u8(va);
+                        const uint64_t a64 = vget_lane_u64(vreinterpret_u64_u8(a8), 0);
+                        if (a64 == 0u) { sp += 24; dp += 24; continue; }
+                        if (a64 == ~uint64_t(0)) { std::memcpy(dp, sp, 24); sp += 24; dp += 24; continue; }
+                        const uint8x8_t inv = vsub_u8(v255_8, a8);
+                        const uint8x8_t is0 = vceq_u8(a8, v0_8);
+                        const uint8x8_t is255 = vceq_u8(a8, v255_8);
+                        const uint8x8x3_t sv = vld3_u8(sp);
+                        uint8x8x3_t dv = vld3_u8(dp);
+                        for (int ch = 0; ch < 3; ++ch) {
+                            const uint16x8_t prod = vmlal_u8(vmull_u8(sv.val[ch], a8), dv.val[ch], inv);
+                            const uint8x8_t bl = vshrn_n_u16(vaddq_u16(vaddq_u16(prod, v1_16), vshrq_n_u16(prod, 8)), 8);
+                            dv.val[ch] = vbsl_u8(is0, dv.val[ch], vbsl_u8(is255, sv.val[ch], bl));
+                        }
+                        vst3_u8(dp, dv);
+                        sp += 24; dp += 24;
+                    }
+                    xx += 16; ap += 16;
+                }
+            }
+#endif
+            for (; xx < xx1; ) {
+                const unsigned a = *ap;
+                if (a == 0) { ++xx; sp += 3; ++ap; dp += 3; continue; }
+                if (a != 255) {
+                    const unsigned inv = 255u - a;
+                    dp[0] = div255_exact(sp[0] * a + dp[0] * inv);
+                    dp[1] = div255_exact(sp[1] * a + dp[1] * inv);
+                    dp[2] = div255_exact(sp[2] * a + dp[2] * inv);
+                    ++xx; sp += 3; ++ap; dp += 3; continue;
                 }
                 int64_t run = xx + 1;
-                size_t ra = ai + 1;
-                while (run < xx1 && alpha[ra] == 255) { ++run; ++ra; }
-                std::memcpy(&dst[size_t(di)], &src[si], size_t(run - xx) * 3);
-                si += size_t(run - xx) * 3;
-                ai = ra;
-                di += int64_t(run - xx) * 3;
+                const uint8_t* ra = ap + 1;
+                while (run < xx1 && *ra == 255) { ++run; ++ra; }
+                const size_t nbytes = size_t(run - xx) * 3u;
+                if (&src == &dst) std::memmove(dp, sp, nbytes);
+                else std::memcpy(dp, sp, nbytes);
+                sp += nbytes;
+                ap = ra;
+                dp += nbytes;
                 xx = run;
             }
             continue;
         }
+        if constexpr (Transform == 1 && !Alpha) {
+            if (&src != &dst) {
+                std::memcpy(&dst[size_t(di)], &src[si], size_t(xx1 - xx0) * 3u);
+                continue;
+            }
+        }
+#if defined(__ARM_NEON)
+        if constexpr ((Transform == 2 || Transform == 3) && !Alpha) {
+            if (&src != &dst) {
+                const uint8_t* __restrict__ sp = src.data() + si;
+                uint8_t* __restrict__ dp = dst.data() + size_t(di);
+                int64_t xx = xx0;
+                for (; xx + 8 <= xx1; xx += 8, sp += 24, dp -= 24) {
+                    uint8x8x3_t v = vld3_u8(sp);
+                    v.val[0] = vrev64_u8(v.val[0]);
+                    v.val[1] = vrev64_u8(v.val[1]);
+                    v.val[2] = vrev64_u8(v.val[2]);
+                    vst3_u8(dp - 21, v);
+                }
+                for (; xx < xx1; ++xx, sp += 3, dp -= 3) {
+                    dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
+                }
+                continue;
+            }
+        }
+#endif
         for (int64_t xx = xx0; xx < xx1; ++xx, si += 3, ++ai, di += xstep) {
             unsigned a = 255;
             if constexpr (Alpha) a = alpha[ai];
@@ -59,10 +136,10 @@ inline void pixels(const std::vector<uint8_t>& src, const std::vector<uint8_t>& 
             if (a == 255) {
                 dst[size_t(di)] = src[si]; dst[size_t(di) + 1] = src[si + 1]; dst[size_t(di) + 2] = src[si + 2];
             } else {
-                for (int channel = 0; channel < 3; ++channel) {
-                    unsigned value = src[si + channel] * a + dst[size_t(di) + channel] * (255 - a);
-                    dst[size_t(di) + channel] = uint8_t(value / 255);
-                }
+                const unsigned inv = 255u - a;
+                dst[size_t(di)]     = div255_exact(src[si] * a + dst[size_t(di)] * inv);
+                dst[size_t(di) + 1] = div255_exact(src[si + 1] * a + dst[size_t(di) + 1] * inv);
+                dst[size_t(di) + 2] = div255_exact(src[si + 2] * a + dst[size_t(di) + 2] * inv);
             }
         }
     }
@@ -92,20 +169,60 @@ inline void draw(const std::vector<uint8_t>& src, const std::vector<uint8_t>& al
             const uint8_t* ss = src.data() + (size_t(sy + yy) * sw + sx) * 3;
             const uint8_t* aa = alpha.data() + size_t(sy + yy) * sw + sx;
             uint8_t* dd = dst.data() + (size_t(dy + yy) * dw + dx) * 3;
-            for (int xx = 0; xx < w; ) {
+            int xx = 0;
+#if defined(__ARM_NEON)
+            if (&src != &dst) {
+                const uint8x8_t v255_8 = vdup_n_u8(255);
+                const uint8x8_t v0_8 = vdup_n_u8(0);
+                while (xx + 16 <= w) {
+                    const uint8x16_t va = vld1q_u8(aa + xx);
+                    const uint64x2_t va64 = vreinterpretq_u64_u8(va);
+                    if ((vgetq_lane_u64(va64, 0) | vgetq_lane_u64(va64, 1)) == 0u) {
+                        xx += 16; ss += 48; dd += 48; continue;
+                    }
+                    if ((vgetq_lane_u64(va64, 0) & vgetq_lane_u64(va64, 1)) == ~uint64_t(0)) {
+                        std::memcpy(dd, ss, 48);
+                        xx += 16; ss += 48; dd += 48; continue;
+                    }
+                    for (int h8 = 0; h8 < 2; ++h8) {
+                        const uint8x8_t a8 = h8 == 0 ? vget_low_u8(va) : vget_high_u8(va);
+                        const uint64_t a64 = vget_lane_u64(vreinterpret_u64_u8(a8), 0);
+                        if (a64 == 0u) { ss += 24; dd += 24; continue; }
+                        if (a64 == ~uint64_t(0)) { std::memcpy(dd, ss, 24); ss += 24; dd += 24; continue; }
+                        const uint8x8_t inv = vsub_u8(v255_8, a8);
+                        const uint8x8_t is0 = vceq_u8(a8, v0_8);
+                        const uint8x8_t is255 = vceq_u8(a8, v255_8);
+                        const uint8x8x3_t sv = vld3_u8(ss);
+                        uint8x8x3_t dv = vld3_u8(dd);
+                        for (int ch = 0; ch < 3; ++ch) {
+                            const uint16x8_t prod = vmlal_u8(vmull_u8(sv.val[ch], a8), dv.val[ch], inv);
+                            const uint8x8_t bl = vshrn_n_u16(prod, 8);
+                            dv.val[ch] = vbsl_u8(is0, dv.val[ch], vbsl_u8(is255, sv.val[ch], bl));
+                        }
+                        vst3_u8(dd, dv);
+                        ss += 24; dd += 24;
+                    }
+                    xx += 16;
+                }
+            }
+#endif
+            for (; xx < w; ) {
                 uint8_t a = aa[xx];
                 if (a == 0) { ++xx; ss += 3; dd += 3; continue; }
                 if (a != 255) {
-                    dd[0] = uint8_t((ss[0] * a + dd[0] * (255 - a)) >> 8);
-                    dd[1] = uint8_t((ss[1] * a + dd[1] * (255 - a)) >> 8);
-                    dd[2] = uint8_t((ss[2] * a + dd[2] * (255 - a)) >> 8);
+                    const unsigned inv = 255u - a;
+                    dd[0] = uint8_t((ss[0] * a + dd[0] * inv) >> 8);
+                    dd[1] = uint8_t((ss[1] * a + dd[1] * inv) >> 8);
+                    dd[2] = uint8_t((ss[2] * a + dd[2] * inv) >> 8);
                     ++xx; ss += 3; dd += 3; continue;
                 }
                 int run = xx + 1;
                 while (run < w && aa[run] == 255) ++run;
-                std::memcpy(dd, ss, size_t(run - xx) * 3);
-                ss += size_t(run - xx) * 3;
-                dd += size_t(run - xx) * 3;
+                const size_t nbytes = size_t(run - xx) * 3u;
+                if (&src == &dst) std::memmove(dd, ss, nbytes);
+                else std::memcpy(dd, ss, nbytes);
+                ss += nbytes;
+                dd += nbytes;
                 xx = run;
             }
         }

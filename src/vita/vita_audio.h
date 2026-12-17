@@ -90,7 +90,7 @@ private:
         bool started = false;
         size_t head = 0, tail = 0, queued = 0, owned = 0;
         WorkerReport report{};
-        std::atomic<bool> stop{false}, unsafe_output{false}, worker_sleeping{false};
+        std::atomic<bool> stop{false}, unsafe_output{false}, worker_sleeping{false}, report_dirty{false};
         std::atomic<int> fatal{0};
         // Published before fatal (release), immutable until the worker joins.
         const char* fatal_operation = "none";
@@ -221,7 +221,7 @@ private:
                         s.worker_sleeping.store(false, std::memory_order_relaxed);
                         continue;
                     }
-                    SceUInt timeout = 10000;
+                    SceUInt timeout = 100000;
                     const int wait_rc = sceKernelWaitSema(s.wake, 1, &timeout);
                     s.worker_sleeping.store(false, std::memory_order_relaxed);
                     if (s.stop.load(std::memory_order_acquire)) break;
@@ -233,7 +233,6 @@ private:
                 const size_t index = next_block;
                 next_block = (next_block + 1) % BufferCount;
                 int16_t* pcm = s.blocks[index].pcm;
-                std::memset(pcm, 0, BufferBytes);
                 const uint64_t r0 = micros();
                 s.async_engine->renderAsync(pcm, Frames);
                 const uint64_t r_us = elapsed(r0, micros());
@@ -264,6 +263,7 @@ private:
                     held = index;
                     s.owned = 1;
                 }
+                s.report_dirty.store(true, std::memory_order_release);
                 (void)sceKernelUnlockMutex(s.mutex, 1);
                 if (rc < 0) break;
             }
@@ -301,6 +301,7 @@ private:
                 held = index;
             }
             const bool empty = s.queued == 0;
+            s.report_dirty.store(true, std::memory_order_release);
             (void)sceKernelUnlockMutex(s.mutex, 1);
             if (rc < 0) break; // No unbounded retries on a failed audio service.
             if (empty && !drain(s, held, !s.stop.load(std::memory_order_acquire))) break;
@@ -321,6 +322,7 @@ private:
         if (!state_ || state_->mutex < 0 || !lock()) return;
         const WorkerReport r = state_->report;
         state_->report = WorkerReport{};
+        state_->report_dirty.store(false, std::memory_order_relaxed);
         observeQueueLocked();
         const bool is_async = state_->async_engine != nullptr;
         unlock();
@@ -350,6 +352,7 @@ private:
         State& s = *state_;
         s.stop.store(false, std::memory_order_relaxed);
         s.worker_sleeping.store(false, std::memory_order_relaxed);
+        s.report_dirty.store(false, std::memory_order_relaxed);
         s.fatal.store(0, std::memory_order_relaxed);
         s.fatal_unreported = false; fatal_seen_ = fatal_returned_ = false;
         s.head = s.tail = s.queued = s.owned = 0;
@@ -479,8 +482,11 @@ private:
     }
 
     Result serviceAsync(Engine& engine) {
-        collectWorker();
         if (!state_ || !state_->started || suspended_) return 0;
+        if (state_->report_dirty.load(std::memory_order_acquire) ||
+            (state_->fatal.load(std::memory_order_acquire) && !fatal_seen_)) {
+            collectWorker();
+        }
         const int fatal_rc = state_->fatal.load(std::memory_order_acquire);
         if (fatal_rc) {
             if (fatal_returned_) return 0;

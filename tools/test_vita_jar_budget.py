@@ -43,6 +43,7 @@ def build_unit():
 #include <fstream>
 #include <iterator>
 #include <iostream>
+#include "archive_crc32.h"
 extern "C" int puff(unsigned char*,unsigned long*,const unsigned char*,unsigned long*);
 #define J2ME_HOST_VITA 1
 #define VMS_CL(name) name
@@ -126,7 +127,7 @@ def main():
             source.write_text(contents)
             binary = directory / name
             subprocess.run(shlex.split(os.environ.get("CXX", "c++")) + [
-                "-std=c++17", "-O2", str(source), str(puff), "-o", str(binary)], check=True)
+                "-std=c++17", "-O2", "-I" + str(ROOT / "src"), str(source), str(puff), "-o", str(binary)], check=True)
             return binary
 
         binary = compile_unit(unit, "test")

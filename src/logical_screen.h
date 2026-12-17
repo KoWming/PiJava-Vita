@@ -124,6 +124,12 @@ inline ViewportRect fit_viewport(int box_x,int box_y,int box_w,int box_h,int src
     const int vw=std::max(1,std::min(box_w,int((int64_t(box_h)*src_w+src_h/2)/src_h)));
     return {box_x+(box_w-vw)/2,box_y,vw,box_h};
 }
+inline ViewportRect fit_viewport_rotated(int box_x,int box_y,int box_w,int box_h,int src_w,int src_h,int scale_mode,int rotation) {
+    const int rot=((rotation%4)+4)%4;
+    const int eff_w=(rot&1)?src_h:src_w;
+    const int eff_h=(rot&1)?src_w:src_h;
+    return fit_viewport(box_x,box_y,box_w,box_h,eff_w,eff_h,scale_mode);
+}
 struct View {
     // Legacy output policy: fixed 480x640 game viewport. The Java canvas
     // resolution is only the source sampling grid; it never changes the

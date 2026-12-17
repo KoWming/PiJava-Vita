@@ -6,6 +6,9 @@
 // 1 integer/reference leaf, 3 raw-binary32 transport, 4 float math; 0 ineligible.
 // The caller completes static class initialization before caching eligibility.
 // Float eligibility is structural; its runtime rollback flag is checked per call.
+#if defined(__GNUC__)
+[[gnu::noinline]]
+#endif
 static uint8_t classify_read_leaf(const Method& m) {
 #ifdef J2ME_P61_PROF
     (void)m;
@@ -56,6 +59,9 @@ static uint8_t classify_read_leaf(const Method& m) {
     return float_math?4:raw_float?3:1;
 #endif
 }
+#if defined(__GNUC__)
+[[gnu::noinline]]
+#endif
 static bool execute_read_leaf(Method* m,const Value* args,int count,unsigned budget,Value& result,unsigned& executed) {
     executed=0;
     if(!m || count<0 || count>8 || count>m->max_locals || !budget || (count && !args))return false;
@@ -73,15 +79,22 @@ static bool execute_read_leaf(Method* m,const Value* args,int count,unsigned bud
     if(m->read_leaf_kind==4)return false;
 #endif
     if((m->read_leaf_kind==3 || m->read_leaf_kind==4) && !VMS_EXEC(g_fast_float241_enabled))return false;
-    struct Scratch {SmallValueVec<16> locals,stack;};
-    static thread_local Scratch scratch;
-    Frame frame;frame.method=m;frame.locals.swap(scratch.locals);frame.stack.swap(scratch.stack);
-    struct ReturnBuffers {
-        Frame& f;Scratch& s;
-        ~ReturnBuffers(){f.locals.clear();f.stack.clear();f.locals.swap(s.locals);f.stack.swap(s.stack);}
-    } release{frame,scratch};
-    frame.locals.assign(std::max<int>(m->max_locals,count),Value{});frame.stack.clear();frame.stack.reserve(m->max_stack);
+    // Direct stack-local Frame avoids thread_local (__emutls_get_address on Vita)
+    // and buffer swaps; max_locals/max_stack <= 8 always fit in SmallValueVec<16>.
+    Frame frame;
+    frame.method=m;
+    const int nloc=std::max<int>(m->max_locals,count);
+#ifdef J2ME_VM_ARRAY_STORAGE_H
+    frame.locals.reserve(size_t(nloc));
+    for(int i=0;i<count;++i)frame.locals.data()[i]=args[i];
+    for(int i=count;i<nloc;++i)frame.locals.data()[i]=Value{};
+    frame.locals.set_size_raw(size_t(nloc));
+    frame.stack.reserve(size_t(m->max_stack));
+#else
+    frame.locals.resize(size_t(nloc));
     for(int i=0;i<count;++i)frame.locals[size_t(i)]=args[i];
+    frame.stack.reserve(size_t(m->max_stack));
+#endif
     // Arithmetic can advance the shared float counter before a later opcode
     // declines (nonfinite operand, unresolved read, or fuel). The ordinary
     // invocation will execute that prefix again, so speculation must not count.

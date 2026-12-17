@@ -37,6 +37,9 @@ VMS_PLAT_ACCESSOR(g_menu_settings, host_menu::Settings)
 #include "game_scan.h"
 #include "ui_fps.h"
 #include "ui_menu_partial.h"
+#include "../game_data_editor.h"
+#include "../host_midlet_choices.h"
+#include "data_editor_ui.h"
 
 extern "C" {
 __attribute__((used)) unsigned int _newlib_heap_size_user=192u*1024u*1024u;
@@ -338,6 +341,7 @@ struct State {
     std::map<std::string,int> speeds;
     speed_keys::State speed_keys;
     bool running=true,in_game=false,ui_dirty=true,gate=false,system_overlay=false;
+    bool standard_keys_cached=false;
     bool rear_touch_opt_in=false,rear_touch_enabled=false;
     uint64_t rear_grip_ids[2]{};
     bool status_error=false,status_neutral=false,scrolling=false;
@@ -372,6 +376,15 @@ struct State {
     std::vector<std::string> row_paths,row_ids;
     host_menu::MoreSettingsState more;
     host_menu::AboutState about;
+    game_data::Session data_session;
+    vita_data_ui::State data_ui;
+    struct MidletPicker {
+        bool open=false,import_legacy=false;
+        int selected=0;
+        std::string path;
+        std::vector<host_midlet::Choice> choices;
+        void close(){open=false;choices.clear();path.clear();selected=0;import_legacy=false;}
+    } midlet_picker;
     std::string play_key;
     int64_t play_started_ms=0;
 };
@@ -781,7 +794,8 @@ static Rect game_rect(){return {300,32,360,480};}
 static Rect active_game_rect() {
     const int w=s.active_view_w>0?s.active_view_w:VMS_RS(g_screen_w);
     const int h=s.active_view_h>0?s.active_view_h:VMS_RS(g_screen_h);
-    const auto vp=logical_screen::fit_viewport(300,32,360,480,w,h,VMS_PLAT(g_menu_settings).scale);
+    const auto vp=logical_screen::fit_viewport_rotated(300,32,360,480,w,h,
+        VMS_PLAT(g_menu_settings).scale,VMS_PLAT(g_menu_settings).rotation);
     return {float(vp.x),float(vp.y),float(vp.w),float(vp.h)};
 }
 static void pointer_event(const char* name,int target,int x,int y) {
@@ -799,13 +813,16 @@ static void release_input() {
 }
 static void freeze() {release_input();host_freeze236(true);j2me_rms_fast_cache::flush_all();s.gate=true;}
 static bool standard_game_keys() {
-    return VMS_CL(g_jar_files).count("BioMain.class")&&VMS_CL(g_jar_files).count("BioCanvas.class")&&VMS_CL(g_jar_files).count("BioCtrl.class");
+    return s.standard_keys_cached;
 }
 static void pause_game(const std::string& reason="START 存档与按键菜单") {
     if(!s.in_game)return;
     diag_probe::phase_begin("menu_open");diag_probe::set_phase(diag_probe::PhasePaused);
     const bool paused=VMS_PLAT(g_host_paused);
     freeze();s.editor.begin(s.keymaps,s.mapping_id,s.mapping_name,standard_game_keys(),paused);
+    s.editor.has_data_tab=true;
+    s.data_ui.pad.close();
+    s.data_session.valid();
     s.scene=Scene::Editor;s.editor.save_note=reason;s.ui_dirty=true;
     log_line(vita_perf::stage_line(s.perf_session_id,s.perf_launch_id,"pause",paint_clock_us()));
     log_line("VITA pause reason="+reason);log_line("L3MENU open page=save_exit Vita_START_reserved=1");
@@ -890,6 +907,7 @@ static void refresh_rear_touch_mode() {
 }
 static void select_game(const std::string& path,const std::string& identity) {
     s.mapping_id=identity;
+    s.standard_keys_cached=VMS_CL(g_jar_files).count("BioMain.class")&&VMS_CL(g_jar_files).count("BioCanvas.class")&&VMS_CL(g_jar_files).count("BioCtrl.class");
     const std::map<std::string,std::string> properties(VMS_CL(g_props).begin(),VMS_CL(g_props).end());
     s.mapping_name=game_names::choose_name(properties);
     if(s.mapping_name.empty())s.mapping_name=game_names::strip_jar(path);
@@ -958,6 +976,68 @@ static bool launch_jar(const std::string& path,bool load_saved,bool import_legac
     log_line(vita_perf::launch_line(perf_identity,load_saved?"continue":"cold_start",paint_clock_us()));
     return true;
 }
+static bool launch_jar_entry(const std::string& path,bool import_legacy,const std::string& chosen_class="") {
+    VMS_CL(g_jar_files).clear();VMS_CL(g_props).clear();
+    struct stat info{};
+    if(stat(path.c_str(),&info)!=0||!S_ISREG(info.st_mode)){note("无法读取 JAR",true);return false;}
+    if(info.st_size<0||uint64_t(info.st_size)>64u*1024u*1024u){note("JAR 超过 64 MiB 上限",true);return false;}
+    quiesce_icon_worker_for_launch();
+    struct IconLaunchGuard {
+        bool active=true;
+        ~IconLaunchGuard(){if(active)resume_icon_worker();}
+    } icon_guard;
+    std::vector<uint8_t> bytes;
+    if(!read_whole(path,bytes)){note("无法读取 JAR",true);return false;}
+    std::string error;
+    if(!unzip(bytes,VMS_CL(g_jar_files),error)){note("JAR 无效："+error,true);return false;}
+    const std::string identity=rms_jar_identity(bytes.data(),bytes.size());
+    std::vector<uint8_t>().swap(bytes);
+    if(!unpack_nested_jars(error)){note("嵌套 JAR 无效："+error,true);return false;}
+    load_props();load_sidecar_jad(path);
+    std::string main=chosen_class;
+    if(main.empty()) {
+        auto picks=host_midlet::choices(VMS_CL(g_props),[](const std::string& cls){
+            return VMS_CL(g_jar_files).count(cls+".class")!=0;
+        });
+        if(picks.size()>1) {
+            s.midlet_picker.open=true;
+            s.midlet_picker.import_legacy=import_legacy;
+            s.midlet_picker.selected=0;
+            s.midlet_picker.path=path;
+            s.midlet_picker.choices=std::move(picks);
+            s.ui_dirty=true;
+            log_line("LAUNCH midlet_picker count="+std::to_string(s.midlet_picker.choices.size())+" jar="+path);
+            return false;
+        }
+        if(picks.size()==1)main=picks[0].class_name;
+    }
+    if(!chapter_save::recover(j2me_paths::join("rms"),identity,error)){note("存档恢复失败："+error,true);return false;}
+    diag_probe::phase_begin("launch_first_frame");
+    VMS_CL(g_classpath)={j2me_paths::asset("classes")};select_game(path,identity);
+    if(main.empty())main=manifest_midlet();
+    if(main.empty())main=find_midlet_class();
+    if(main.empty()){note("JAR 中没有 MIDlet",true);return false;}
+    for(char& c:main)if(c=='.')c='/';
+    select_screen_sidecar(path,identity);
+    VMS_RS(g_fb).assign(size_t(VMS_RS(g_screen_w))*VMS_RS(g_screen_h)*3u,0);
+    VMS_RS(g_fb_dirty)=true;
+    log_line("LAUNCH vita class="+main+" jar="+path);
+    launch_class(main,identity,import_legacy);
+    icon_guard.active=false;
+    s.data_session.reset();s.data_ui.reset_ui();
+    VMS_PLAT(g_launched_path)=path;s.in_game=true;s.scene=Scene::Game;s.gate=true;s.ui_dirty=true;
+    s.play_key=path_basename(path);s.play_started_ms=monotonic_ms();
+    s.stats.begin(s.play_key,menu_stats::now_utc());
+    s.fps_started=paint_clock_us();s.fps_frames=VMS_RS(g_present_frames);apply_settings();
+    vita_perf::LaunchIdentity perf_identity;
+    perf_identity.session_id=s.perf_session_id;perf_identity.launch_id=++s.perf_launch_id;
+    perf_identity.game_sha256=identity;perf_identity.logical_width=VMS_RS(g_screen_w);perf_identity.logical_height=VMS_RS(g_screen_h);
+    perf_identity.speed_fps=host_speed::normalize(VMS_EXEC(g_speed_cap));
+    perf_identity.filter_id=int(display_filter::normalized(VMS_PLAT(g_menu_settings).filter));
+    perf_identity.build_fingerprint=J2ME_VITA_BUILD_FINGERPRINT;
+    log_line(vita_perf::launch_line(perf_identity,"cold_start",paint_clock_us()));
+    return true;
+}
 static void apply_vita_clocks() {
     (void)scePowerSetArmClockFrequency(444);
     (void)scePowerSetBusClockFrequency(222);
@@ -972,7 +1052,7 @@ static int power_callback(int /*notifyId*/,int /*notifyCount*/,int powerInfo,voi
     if(powerInfo&(SCE_POWER_CB_SYSTEM_RESUME|SCE_POWER_CB_APP_RESUME))s.power_resumed.store(true,std::memory_order_release);
     return 0;
 }
-static void stop_game() {diag_probe::phase_begin("exit_to_library");release_input();lifecycle_destroy();stop_thread();library();}
+static void stop_game() {diag_probe::phase_begin("exit_to_library");s.data_session.reset();s.data_ui.reset_ui();release_input();lifecycle_destroy();stop_thread();library();}
 static void poll_system() {
     (void)sceKernelCheckCallback();
     if(s.power_suspending.exchange(false,std::memory_order_acq_rel)) {
@@ -1064,7 +1144,7 @@ static void game_input(const SceCtrlData& pad,const SceTouchData& touch,const Sc
             int gx=0,gy=0;
             const int vw=s.active_view_w>0?s.active_view_w:VMS_RS(g_screen_w);
             const int vh=s.active_view_h>0?s.active_view_h:VMS_RS(g_screen_h);
-            if(vita_original_controls::to_game_scaled(x,y,vw,vh,VMS_PLAT(g_menu_settings).scale,gx,gy)) {
+            if(vita_original_controls::to_game_rotated(x,y,vw,vh,VMS_PLAT(g_menu_settings).scale,VMS_PLAT(g_menu_settings).rotation,gx,gy)) {
                 s.touch_id=r.id;s.pointer_target=VMS_RS(g_current);s.px=gx;s.py=gy;tracked=&r;
                 pointer_event("pointerPressed",s.pointer_target,gx,gy);
             }
@@ -1081,7 +1161,7 @@ static void game_input(const SceCtrlData& pad,const SceTouchData& touch,const Sc
             int gx=0,gy=0;
             const int vw=s.active_view_w>0?s.active_view_w:VMS_RS(g_screen_w);
             const int vh=s.active_view_h>0?s.active_view_h:VMS_RS(g_screen_h);
-            if(vita_original_controls::to_game_scaled(x,y,vw,vh,VMS_PLAT(g_menu_settings).scale,gx,gy)&&(gx!=s.px||gy!=s.py)) {
+            if(vita_original_controls::to_game_rotated(x,y,vw,vh,VMS_PLAT(g_menu_settings).scale,VMS_PLAT(g_menu_settings).rotation,gx,gy)&&(gx!=s.px||gy!=s.py)) {
                 s.px=gx;s.py=gy;pointer_event("pointerDragged",s.pointer_target,gx,gy);
             }
         }
@@ -1101,9 +1181,59 @@ static void game_input(const SceCtrlData& pad,const SceTouchData& touch,const Sc
     VMS_PLAT(g_key_states)=(VMS_PLAT(g_host_paused)||VMS_EXEC(g_midlet_state)!=MidletState::Active)?0:physical_actions;
     if(Value* held=game_canvas_state(VMS_RS(g_current),"keyHeld"))held->i=VMS_PLAT(g_key_states);
 }
+static void data_pad_submit() {
+    const auto mode=s.data_ui.pad.mode;
+    const std::string raw=s.data_ui.pad.text.empty()?std::string("0"):s.data_ui.pad.text;
+    s.data_ui.pad.close();
+    int64_t val=0;
+    if(!game_data::parse_decimal(raw,val)) {
+        s.data_ui.note="数值格式无效或超出 64 位整数范围";
+        s.data_ui.note_error=true;
+        return;
+    }
+    if(mode==vita_data_ui::PadMode::Search) {
+        const bool ok=s.data_session.begin(val,false);
+        s.data_ui.selection=0;
+        s.data_ui.note=s.data_session.note;
+        s.data_ui.note_error=!ok;
+        log_line("DATA search val="+std::to_string(val)+" type="+std::string(1,s.data_session.type())+" ok="+std::to_string(ok));
+    } else if(mode==vita_data_ui::PadMode::Refine) {
+        const bool ok=s.data_session.begin(val,true);
+        s.data_ui.selection=0;
+        s.data_ui.note=s.data_session.note;
+        s.data_ui.note_error=!ok;
+        log_line("DATA refine val="+std::to_string(val)+" ok="+std::to_string(ok));
+    } else if(mode==vita_data_ui::PadMode::Edit) {
+        const bool ok=s.data_session.write(s.data_ui.selection,val);
+        s.data_ui.note=s.data_session.note;
+        s.data_ui.note_error=!ok;
+        log_line("DATA write idx="+std::to_string(s.data_ui.selection)+" val="+std::to_string(val)+" ok="+std::to_string(ok));
+    }
+}
+static vita_data_ui::View build_data_view() {
+    vita_data_ui::View v;
+    s.data_session.valid();
+    v.count=s.data_session.count();
+    v.busy=s.data_session.busy();
+    v.ready=s.data_session.ready();
+    v.type=s.data_session.type();
+    v.note=s.data_session.note;
+    s.data_ui.clamp(v.count);
+    if(v.ready&&v.count) {
+        const size_t first=s.data_ui.first();
+        const size_t end=std::min(v.count,first+vita_data_ui::visible_rows);
+        v.rows.reserve(end-first);
+        for(size_t i=first;i<end;++i) {
+            int64_t val=0;
+            const bool ok=s.data_session.read(i,val);
+            v.rows.push_back({s.data_session.label(i),ok?std::to_string(val):std::string("已失效")});
+        }
+    }
+    return v;
+}
 static void editor_result(host_keymap::Result result) {
     using host_keymap::Result;
-    if(result==Result::Close)resume_game();
+    if(result==Result::Close){s.data_ui.pad.close();if(s.data_session.busy())s.data_session.cancel();resume_game();}
     else if(result==Result::ExitGame){log_line("L3MENU exit confirmed=1");stop_game();}
     else if(result==Result::Save) {
         const bool ok=host_keymap::commit(j2me_paths::join("keymap.cfg"),s.keymaps,s.mapping_id,s.editor.draft,s.editor.global);
@@ -1127,6 +1257,65 @@ static void editor_action(host_keymap::Action action) {editor_result(host_keymap
 static void editor_input(uint32_t down,uint32_t held) {
     using host_keymap::Action;
     const auto page=s.editor.page;
+    if(page==host_keymap::Page::Data) {
+        s.data_session.valid();
+        if(s.data_ui.pad.open()) {
+            if(down&SCE_CTRL_START){s.data_ui.pad.close();s.ui_dirty=true;return;}
+            if(down&SCE_CTRL_SELECT){data_pad_submit();s.ui_dirty=true;return;}
+            if(down&SCE_CTRL_CIRCLE){
+                if(!s.data_ui.pad.text.empty())s.data_ui.pad.backspace();
+                else s.data_ui.pad.close();
+                s.ui_dirty=true;return;
+            }
+            if(down&SCE_CTRL_UP)s.data_ui.pad.move(0,-1);
+            else if(down&SCE_CTRL_DOWN)s.data_ui.pad.move(0,1);
+            else if(down&SCE_CTRL_LEFT)s.data_ui.pad.move(-1,0);
+            else if(down&SCE_CTRL_RIGHT)s.data_ui.pad.move(1,0);
+            else if(down&SCE_CTRL_CROSS) {
+                const auto act=s.data_ui.pad.press(s.data_ui.pad.cursor);
+                if(act==vita_data_ui::NumPad::KeyAction::Confirm)data_pad_submit();
+                else if(act==vita_data_ui::NumPad::KeyAction::Cancel)s.data_ui.pad.close();
+            }
+            if(down)s.ui_dirty=true;
+            return;
+        }
+        if(down&SCE_CTRL_START){editor_action(Action::Close);return;}
+        if(down&SCE_CTRL_LTRIGGER){if(s.data_session.busy())s.data_session.cancel();editor_action(Action::PreviousPage);}
+        else if(down&SCE_CTRL_RTRIGGER){if(s.data_session.busy())s.data_session.cancel();editor_action(Action::NextPage);}
+        else if(down&SCE_CTRL_CIRCLE) {
+            if(s.data_session.busy()){s.data_session.cancel();s.data_ui.note=s.data_session.note;s.data_ui.note_error=false;}
+            else editor_action(Action::Close);
+        } else if(down&SCE_CTRL_SELECT) {
+            if(!s.data_session.busy()){s.data_ui.note.clear();s.data_ui.pad.begin(vita_data_ui::PadMode::Search);}
+        } else if(down&SCE_CTRL_SQUARE) {
+            if(!s.data_session.busy()) {
+                s.data_ui.note.clear();
+                s.data_ui.pad.begin(s.data_session.ready()&&s.data_session.count()?vita_data_ui::PadMode::Refine:vita_data_ui::PadMode::Search);
+            }
+        } else if(down&SCE_CTRL_TRIANGLE) {
+            if(!s.data_session.busy()) {
+                s.data_session.set_type(vita_data_ui::next_type(s.data_session.type()));
+                s.data_ui.selection=0;
+                s.data_ui.note=std::string("已切换数据类型：")+vita_data_ui::type_name(s.data_session.type());
+                s.data_ui.note_error=false;
+            }
+        } else if(down&SCE_CTRL_CROSS) {
+            int64_t cur=0;
+            if(s.data_session.read(s.data_ui.selection,cur)) {
+                s.data_ui.note.clear();
+                s.data_ui.pad.begin(vita_data_ui::PadMode::Edit,std::to_string(cur));
+            } else if(!s.data_session.busy()) {
+                s.data_ui.note="请先按 SELECT 搜索并选中有效结果";
+                s.data_ui.note_error=true;
+            }
+        } else if(down&SCE_CTRL_UP)s.data_ui.move(-1,s.data_session.count());
+        else if(down&SCE_CTRL_DOWN)s.data_ui.move(1,s.data_session.count());
+        else if(down&SCE_CTRL_LEFT)s.data_ui.move(-int(vita_data_ui::visible_rows),s.data_session.count());
+        else if(down&SCE_CTRL_RIGHT)s.data_ui.move(int(vita_data_ui::visible_rows),s.data_session.count());
+        if(page!=s.editor.page)log_line(std::string("L3MENU page=")+(s.editor.page==host_keymap::Page::SaveExit?"save_exit":s.editor.page==host_keymap::Page::Keymap?"keymap":"data"));
+        if(down)s.ui_dirty=true;
+        return;
+    }
     const uint32_t arrows=SCE_CTRL_UP|SCE_CTRL_DOWN|SCE_CTRL_LEFT|SCE_CTRL_RIGHT;
     const uint32_t commands=SCE_CTRL_START|SCE_CTRL_SELECT|SCE_CTRL_LTRIGGER|SCE_CTRL_RTRIGGER|
         SCE_CTRL_CIRCLE|SCE_CTRL_SQUARE|SCE_CTRL_TRIANGLE|SCE_CTRL_CROSS;
@@ -1147,7 +1336,7 @@ static void editor_input(uint32_t down,uint32_t held) {
     else if(down&SCE_CTRL_DOWN)editor_action(Action::Down);
     else if(down&SCE_CTRL_LEFT)editor_action(Action::Left);
     else if(down&SCE_CTRL_RIGHT)editor_action(Action::Right);
-    if(page!=s.editor.page)log_line(std::string("L3MENU page=")+(s.editor.page==host_keymap::Page::SaveExit?"save_exit":"keymap"));
+    if(page!=s.editor.page)log_line(std::string("L3MENU page=")+(s.editor.page==host_keymap::Page::SaveExit?"save_exit":s.editor.page==host_keymap::Page::Keymap?"keymap":"data"));
     if(down||repeated)s.ui_dirty=true;
 }
 static void delete_action(menu_actions::Action action) {
@@ -1238,6 +1427,7 @@ static void refresh_more_settings_items() {
     s.more.items={
         "搜索游戏",
         std::string("显示缩放：")+host_menu::scale_name(VMS_PLAT(g_menu_settings).scale),
+        std::string("画面旋转：")+host_menu::rotation_name(VMS_PLAT(g_menu_settings).rotation),
         screen_preset_label(),
         "重命名",
         "继承存档",
@@ -1262,6 +1452,14 @@ static void more_settings_action(int index,int dir=1) {
         return;
     }
     if(index==2) {
+        auto& rot=VMS_PLAT(g_menu_settings).rotation;
+        rot=dir>=0?host_menu::next_rotation(rot):host_menu::prev_rotation(rot);
+        save_settings();
+        refresh_more_settings_items();
+        log_line("LIBRARY rotation="+std::to_string(rot)+" name="+host_menu::rotation_name(rot));
+        return;
+    }
+    if(index==3) {
         cycle_screen_preset(dir);
         refresh_more_settings_items();
         return;
@@ -1270,18 +1468,18 @@ static void more_settings_action(int index,int dir=1) {
     log_line("LIBRARY more action="+std::to_string(index));
     switch(index) {
         case 0: open_initial_index();break;
-        case 3: note("重命名暂不支持：请在电脑上修改 JAR 文件名后再拷入",true);break;
-        case 4: if(!begin_chapter_import())note("没有其他游戏可供继承存档",false,true);break;
-        case 5:
+        case 4: note("重命名暂不支持：请在电脑上修改 JAR 文件名后再拷入",true);break;
+        case 5: if(!begin_chapter_import())note("没有其他游戏可供继承存档",false,true);break;
+        case 6:
             if(!s.items.empty())s.deletion.begin(s.items[size_t(s.selected)].path,s.items[size_t(s.selected)].label);
             break;
-        case 6:
+        case 7:
             if(!s.items.empty()){
                 s.deletion.begin(s.items[size_t(s.selected)].path,s.items[size_t(s.selected)].label);
                 s.deletion.selection=1;  // preselect 删除即时存档
             }
             break;
-        case 7:
+        case 8:
             s.about.open=true;
             log_line("LIBRARY about open=1");
             break;
@@ -1293,11 +1491,25 @@ static void menu_input(uint32_t pressed,int tx,int ty,bool touch_down) {
     if(s.scene==Scene::LegacyImport) {
         if(pressed&(SCE_CTRL_CIRCLE|SCE_CTRL_TRIANGLE)){s.scene=Scene::Library;s.gate=true;}
         else if((pressed&SCE_CTRL_SQUARE)&&!s.items.empty()) {
-            s.scene=Scene::Library;launch_jar(s.items[size_t(s.selected)].path,false,true);return;
+            s.scene=Scene::Library;launch_jar_entry(s.items[size_t(s.selected)].path,true);return;
         }
         s.ui_dirty=true;return;
     }
     if(s.scene!=Scene::Library)return;
+    if(s.midlet_picker.open) {
+        const int total=std::max<int>(1,int(s.midlet_picker.choices.size()));
+        if(pressed&SCE_CTRL_UP){s.midlet_picker.selected=(s.midlet_picker.selected+total-1)%total;s.ui_dirty=true;}
+        else if(pressed&SCE_CTRL_DOWN){s.midlet_picker.selected=(s.midlet_picker.selected+1)%total;s.ui_dirty=true;}
+        else if(pressed&SCE_CTRL_CROSS) {
+            const std::string path=s.midlet_picker.path;
+            const bool legacy=s.midlet_picker.import_legacy;
+            const std::string cls=s.midlet_picker.choices[size_t(s.midlet_picker.selected)].class_name;
+            s.midlet_picker.close();
+            launch_jar_entry(path,legacy,cls);
+            s.ui_dirty=true;
+        } else if(pressed&(SCE_CTRL_CIRCLE|SCE_CTRL_TRIANGLE)){s.midlet_picker.close();s.ui_dirty=true;}
+        return;
+    }
     if(s.about.open) {
         if(pressed&(SCE_CTRL_CIRCLE|SCE_CTRL_TRIANGLE|SCE_CTRL_CROSS)){s.about.open=false;s.ui_dirty=true;log_line("LIBRARY about close=1");}
         return;
@@ -1306,8 +1518,8 @@ static void menu_input(uint32_t pressed,int tx,int ty,bool touch_down) {
         const int total=std::max<int>(1,int(s.more.items.size()));
         if(pressed&SCE_CTRL_UP){s.more.selected=(s.more.selected+total-1)%total;s.ui_dirty=true;}
         else if(pressed&SCE_CTRL_DOWN){s.more.selected=(s.more.selected+1)%total;s.ui_dirty=true;}
-        else if((pressed&SCE_CTRL_LEFT)&&(s.more.selected==1||s.more.selected==2)){more_settings_action(s.more.selected,-1);}
-        else if((pressed&SCE_CTRL_RIGHT)&&(s.more.selected==1||s.more.selected==2)){more_settings_action(s.more.selected,1);}
+        else if((pressed&SCE_CTRL_LEFT)&&(s.more.selected>=1&&s.more.selected<=3)){more_settings_action(s.more.selected,-1);}
+        else if((pressed&SCE_CTRL_RIGHT)&&(s.more.selected>=1&&s.more.selected<=3)){more_settings_action(s.more.selected,1);}
         else if(pressed&SCE_CTRL_CROSS){more_settings_action(s.more.selected,1);}
         else if(pressed&(SCE_CTRL_CIRCLE|SCE_CTRL_TRIANGLE)){s.more.open=false;s.ui_dirty=true;log_line("LIBRARY more close=1");}
         return;
@@ -1387,7 +1599,7 @@ static void menu_input(uint32_t pressed,int tx,int ty,bool touch_down) {
         else if(pressed&SCE_CTRL_LTRIGGER)s.selected=menu_actions::page(s.selected,-1,int(s.items.size()),9);
         else if(pressed&SCE_CTRL_RTRIGGER)s.selected=menu_actions::page(s.selected,1,int(s.items.size()),9);
         else if((pressed&SCE_CTRL_CROSS)&&!s.items.empty()) {
-            launch_jar(s.items[size_t(s.selected)].path,false);s.ui_dirty=true;return;
+            launch_jar_entry(s.items[size_t(s.selected)].path,false);s.ui_dirty=true;return;
         }
     }
     if(pressed||touch_down){s.ui_dirty=true;s.scroll_started=monotonic_ms();}
@@ -1395,6 +1607,26 @@ static void menu_input(uint32_t pressed,int tx,int ty,bool touch_down) {
 // Touch activates the existing original widgets. No second touch-only menu.
 static bool menu_touch_action(int sx,int sy,uint32_t& pressed) {
     int x=0,y=0;if(!vita_original_controls::to_original(sx,sy,x,y))return false;
+    if(s.scene==Scene::Library&&s.midlet_picker.open) {
+        const int items=std::min<int>(8,std::max<int>(1,int(s.midlet_picker.choices.size())));
+        const int step=host_menu::more_row_step(items);
+        const int box_off=items>6?6:8,box_h=items>6?44:50;
+        const int card_h=96+items*step+56,card_y=(720-card_h)/2;
+        const int first=s.midlet_picker.selected/8*8;
+        for(int i=0;i<items&&first+i<int(s.midlet_picker.choices.size());++i) {
+            const int row_y=card_y+86+i*step;
+            if(x>=320&&x<960&&y>=row_y-box_off&&y<row_y-box_off+box_h) {
+                const std::string path=s.midlet_picker.path;
+                const bool legacy=s.midlet_picker.import_legacy;
+                const std::string cls=s.midlet_picker.choices[size_t(first+i)].class_name;
+                s.midlet_picker.close();
+                launch_jar_entry(path,legacy,cls);
+                s.ui_dirty=true;return true;
+            }
+        }
+        s.midlet_picker.close();s.ui_dirty=true;
+        return true;
+    }
     if(s.scene==Scene::Library&&s.about.open) {
         s.about.open=false;s.ui_dirty=true;log_line("LIBRARY about close=1");
         return true;
@@ -1414,10 +1646,50 @@ static bool menu_touch_action(int sx,int sy,uint32_t& pressed) {
     const auto hit=[&](int xx,int yy,int w,int h){return x>=xx&&y>=yy&&x<xx+w&&y<yy+h;};
     if(s.scene==Scene::Editor) {
         using namespace host_keymap;
+        if(s.editor.page==Page::Data&&s.data_ui.pad.open()) {
+            const int k=vita_data_ui::NumPad::hit_key(x,y);
+            if(k>=0) {
+                const auto act=s.data_ui.pad.press(k);
+                if(act==vita_data_ui::NumPad::KeyAction::Confirm)data_pad_submit();
+                else if(act==vita_data_ui::NumPad::KeyAction::Cancel)s.data_ui.pad.close();
+            } else if(x<380||x>=900||y<114||y>=602) {
+                s.data_ui.pad.close();
+            }
+            s.ui_dirty=true;return true;
+        }
         if(y<82) {
-            if(x<250&&s.editor.page!=Page::SaveExit)editor_action(Action::PreviousPage);
-            else if(x>=250&&x<650&&s.editor.page!=Page::Keymap)editor_action(Action::NextPage);
-            else if(x>=1040&&x<1150)editor_action(Action::NextPage);
+            if(x<250&&s.editor.page!=Page::SaveExit){if(s.data_session.busy())s.data_session.cancel();s.editor.page=Page::SaveExit;}
+            else if(x>=250&&x<490&&s.editor.page!=Page::Keymap){if(s.data_session.busy())s.data_session.cancel();s.editor.page=Page::Keymap;}
+            else if(x>=490&&x<720&&s.editor.has_data_tab&&s.editor.page!=Page::Data){s.editor.page=Page::Data;}
+            else if(x>=1040&&x<1150){if(s.data_session.busy())s.data_session.cancel();editor_action(Action::NextPage);}
+        } else if(s.editor.page==Page::Data) {
+            if(y>=627) {
+                if(x<175) {
+                    int64_t cur=0;
+                    if(s.data_session.read(s.data_ui.selection,cur))s.data_ui.pad.begin(vita_data_ui::PadMode::Edit,std::to_string(cur));
+                } else if(x<330) {
+                    if(s.data_session.busy())s.data_session.cancel();
+                    else editor_action(Action::Close);
+                } else if(x<520&&!s.data_session.busy()) {
+                    s.data_ui.pad.begin(s.data_session.ready()&&s.data_session.count()?vita_data_ui::PadMode::Refine:vita_data_ui::PadMode::Search);
+                } else if(x<710&&!s.data_session.busy()) {
+                    s.data_session.set_type(vita_data_ui::next_type(s.data_session.type()));
+                    s.data_ui.selection=0;
+                    s.data_ui.note=std::string("已切换数据类型：")+vita_data_ui::type_name(s.data_session.type());
+                    s.data_ui.note_error=false;
+                } else if(!s.data_session.busy()) {
+                    s.data_ui.pad.begin(vita_data_ui::PadMode::Search);
+                }
+            } else if(x>=48&&x<1232&&y>=160&&y<160+int(vita_data_ui::visible_rows)*44) {
+                const size_t row=size_t((y-160)/44);
+                const size_t idx=s.data_ui.first()+row;
+                if(idx<s.data_session.count()) {
+                    if(s.data_ui.selection==idx) {
+                        int64_t cur=0;
+                        if(s.data_session.read(idx,cur))s.data_ui.pad.begin(vita_data_ui::PadMode::Edit,std::to_string(cur));
+                    } else s.data_ui.selection=idx;
+                }
+            }
         } else if(s.editor.page==Page::SaveExit) {
             if(y>=627)editor_action(x<155?Action::Confirm:Action::Back);
             else if(s.editor.pending==Pending::None&&x>=260&&x<1020&&y>=191&&y<487) {
@@ -1583,7 +1855,12 @@ static void draw_ui(int64_t lib_scroll_ms=-1) {
     s.chrome.resize(size_t(1280)*720);
     const auto text=text_callback(),center=text_callback(true);
     if(s.scene==Scene::Editor) {
-        vita_original_ui::render_editor(s.chrome.data(),1280,s.editor,text,center,advance);
+        if(s.editor.page==host_keymap::Page::Data) {
+            const auto view=build_data_view();
+            vita_data_ui::render(s.chrome.data(),1280,s.data_ui,view,text,center,advance,vita_original_ui::keymap_platform());
+        } else {
+            vita_original_ui::render_editor(s.chrome.data(),1280,s.editor,text,center,advance);
+        }
     } else if(s.scene==Scene::Library) {
         const auto speed=s.items.empty()?std::string("原生"):host_speed::label(speed_keys::lookup(s.speed_keys,s.speeds,s.items[size_t(s.selected)].path));
         const auto icon_fn=[](size_t index){if(index>=s.row_paths.size())return game_icons::Ptr();
@@ -1595,6 +1872,29 @@ static void draw_ui(int64_t lib_scroll_ms=-1) {
         vita_original_ui::render_delete(s.chrome.data(),1280,s.deletion,text,center);
         vita_original_ui::render_chapter(s.chrome.data(),1280,s.chapter,text,true);
         vita_original_ui::render_initial_index(s.chrome.data(),1280,s.initial_index,text,center);
+        if(s.midlet_picker.open) {
+            using host_menu::color;using host_menu::rect;
+            const int total=int(s.midlet_picker.choices.size());
+            const int first=s.midlet_picker.selected/8*8;
+            const int visible=std::min(8,std::max(1,total-first));
+            const int step=host_menu::more_row_step(visible);
+            const int box_h=visible>6?44:50,box_off=visible>6?6:8;
+            const int card_h=96+visible*step+56,card_y=(720-card_h)/2;
+            for(int yy=0;yy<720;++yy)for(int xx=0;xx<1280;++xx)host_keymap::blend(s.chrome[size_t(yy)*1280+xx],color(0x15202b),112);
+            rect(s.chrome.data(),1280,300,card_y+8,680,card_h,color(0xdfe5e4));
+            rect(s.chrome.data(),1280,300,card_y,680,card_h,color(0xffffff));
+            rect(s.chrome.data(),1280,300,card_y,680,4,color(0xc81e41));
+            text(332,card_y+28,"选择游戏入口 (共 "+std::to_string(total)+" 个)",color(0x26313e),28,616);
+            rect(s.chrome.data(),1280,332,card_y+72,616,1,color(0xd8e0e6));
+            for(int i=0;i<visible&&first+i<total;++i) {
+                const int y=card_y+86+i*step;
+                const bool sel=(first+i)==s.midlet_picker.selected;
+                if(sel)host_keymap::rounded(s.chrome.data(),1280,320,y-box_off,640,box_h,10,color(0xffe7ed));
+                const auto& ch=s.midlet_picker.choices[size_t(first+i)];
+                text(348,y+2,std::to_string(ch.number)+". "+ch.label,sel?color(0xc81e41):color(0x26313e),24,592);
+            }
+            text(332,card_y+card_h-40,"↑ ↓ 选择 · × 启动 · ○ 取消",color(0x718094),18,616);
+        }
     } else if(s.scene==Scene::LegacyImport) {
         host_menu::rect(s.chrome.data(),1280,0,0,1280,720,host_menu::color(0x1c201f));
         const auto white=host_menu::color(0xe4e9e5),muted=host_menu::color(0xa3afa7);
@@ -1776,9 +2076,9 @@ static void present_frame() {
     audio_refill_boundary();
     const int64_t prepared=paint_clock_us();
     vita2d_start_drawing();vita2d_clear_screen();
-    if(s.scene==Scene::Game)presenter.draw_view(active_game_rect());
+    if(s.scene==Scene::Game)presenter.draw_view(active_game_rect(),VMS_PLAT(g_menu_settings).rotation);
     presenter.draw_ui();vita2d_end_drawing();const int64_t drawn=paint_clock_us();
-    vita2d_swap_buffers();const int64_t end=paint_clock_us();
+    vita2d_swap_buffers();presenter.on_swap_buffers();const int64_t end=paint_clock_us();
     VMS_PLAT(g_present_stats).add(end-start,0,prepared-start,drawn-prepared,end-drawn);
     pipe.total_us=vita_pipeline::elapsed(start,end);s.pipeline.add(pipe);
     if(s.in_game) {
@@ -1858,9 +2158,13 @@ int main(int,char**) {
         const bool ok=read_whole(j2me_paths::asset(font_names[i]),s.font_data[i])&&s.font.add_font(s.font_data[i].data(),s.font_data[i].size());
         fonts_ok=ok&&fonts_ok;
     }
-    if(!VMS_PLAT(g_presenter).init()||!fonts_ok) {
+    const bool ring_ref=j2me_paths::root_entry_stat("present-ring.reference.enable")==0;
+    const bool presenter_ok=ring_ref?VMS_PLAT(g_presenter).init():VMS_PLAT(g_presenter).init_ring(3);
+    if(!presenter_ok||!fonts_ok) {
         log_line("FATAL Vita textures or original UI fonts");VMS_PLAT(g_presenter).shutdown();vita2d_fini();log_shutdown();return 1;
     }
+    log_line("VITAPRESENTRING schema=1 slots="+std::to_string(VMS_PLAT(g_presenter).ring_slots())+
+        " reference="+std::to_string(ring_ref?1:0)+" marker=ux0:data/PiJava/present-ring.reference.enable");
     const bool audio_thread_ref=j2me_paths::root_entry_stat("vita-audio-thread.reference.enable")==0;
     const int audio=VMS_PLAT(g_audio_sink).init(audio_thread_ref?nullptr:&VMS_PLAT(g_audio));
     log_line("AUDIO init="+std::to_string(audio)+" bounded native output thread async_render="+
@@ -1912,8 +2216,10 @@ int main(int,char**) {
         if(sceCtrlPeekBufferPositive(0,&pad,1)<0){pad={};pad.lx=pad.ly=pad.rx=pad.ry=128;}
         SceTouchData touch{},rear{};
         if(sceTouchPeek(SCE_TOUCH_PORT_FRONT,&touch,1)<0)touch.reportNum=0;
-        if(sceTouchPeek(SCE_TOUCH_PORT_BACK,&rear,1)<0)rear.reportNum=0;
-        update_rear_grip(rear,s.scene!=Scene::Game);
+        if(s.scene!=Scene::Game||s.rear_touch_enabled) {
+            if(sceTouchPeek(SCE_TOUCH_PORT_BACK,&rear,1)<0)rear.reportNum=0;
+            update_rear_grip(rear,s.scene!=Scene::Game);
+        }
         uint32_t pressed=pad.buttons&~s.last_buttons;s.last_buttons=pad.buttons;
         if(s.system_overlay){host_sleep(16);continue;}
         if(s.gate) {
@@ -1996,9 +2302,13 @@ int main(int,char**) {
             {const int64_t turn_ms=vita_pipeline::elapsed(turn_begin,paint_clock_us())/1000;
              if(turn_ms>=2000)log_line("SLOWTURN kind=vm ms="+std::to_string(turn_ms));}
             maybe_emit_runtime_stats();update_fps();
-            if((s.ui_dirty||s.fps_dirty)&&!VMS_RS(g_fb_dirty)){present_frame();VMS_PLAT(g_last_present_us)=paint_clock_us();}
+            if(s.ui_dirty&&!VMS_RS(g_fb_dirty)){present_frame();VMS_PLAT(g_last_present_us)=paint_clock_us();}
             else sched_present_turn(true,false,false,3,present_frame);
         } else {
+            if(s.scene==Scene::Editor&&s.editor.page==host_keymap::Page::Data&&s.data_session.busy()) {
+                s.data_session.step_budget_us(6000);
+                s.ui_dirty=true;
+            }
             if(s.scene==Scene::Library&&!s.chapter.open&&!s.deletion.open&&!s.initial_index.open) {
                 s.catalog.prepare_page(s.paths,s.saved,s.selected,9,instant_exists_fast);s.catalog.select(s.paths,s.selected,monotonic_ms());
                 if(s.catalog.poll_name(s.paths,monotonic_ms(),s.repeat.browsing))s.ui_dirty=true;

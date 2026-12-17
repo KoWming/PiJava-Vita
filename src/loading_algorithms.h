@@ -60,12 +60,21 @@ bool string_hash_code(const std::string& text, int32_t& out, size_t& units, Next
     if (text.size() > max_text_bytes) return false;
     uint32_t hash = 0;
     size_t decoded = 0;
-    for (size_t i = 0; i < text.size();) {
+    const size_t n = text.size();
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(text.data());
+    for (size_t i = 0; i < n;) {
+        const uint8_t b = p[i];
+        if (b < 0x80u) {
+            hash = hash * UINT32_C(31) + uint32_t(b);
+            ++i;
+            ++decoded;
+            continue;
+        }
         const size_t before = i;
         const int ch = next(text, i);
         // A negative charAt result would throw on the native Java path. Never
         // swallow it, truncate it to a char, or allow a non-progressing codec.
-        if (ch < 0 || i <= before || i > text.size()) return false;
+        if (ch < 0 || i <= before || i > n) return false;
         hash = hash * UINT32_C(31) + static_cast<uint32_t>(ch);
         ++decoded;
     }

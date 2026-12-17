@@ -261,7 +261,15 @@ public:
     // the reason is kept in status() and logged by the caller - nothing is silently ignored.
     bool start() {
         if (enabled_) return true;
-        stop_ = false; started_ = 0;
+        stop_ = false; stop_atomic_.store(false, std::memory_order_relaxed);
+        fast_busy_.store(false, std::memory_order_relaxed);
+        fast_rem_.store(0, std::memory_order_relaxed);
+        for (int i = 0; i < Workers; ++i) {
+            w_[i].fast_state.store(0, std::memory_order_relaxed);
+            w_[i].fast_sleeping.store(false, std::memory_order_relaxed);
+            w_[i].has_queued.store(false, std::memory_order_relaxed);
+        }
+        started_ = 0;
 #ifdef J2ME_HOST_VITA
         mu_ = sceKernelCreateMutex("PiJavaP7Mu", 0, 0, nullptr);
         done_sema_ = mu_ >= 0 ? sceKernelCreateSema("PiJavaP7Done", 0, 0, 4096, nullptr) : -1;
@@ -325,72 +333,73 @@ public:
         if (which < 0) which = int(rr_++ % Workers);
         const uint64_t ticket = ++next_ticket_;
         w_[which].q.push_back(Item{ticket, epoch_, std::move(fn)});
+        w_[which].has_queued.store(true, std::memory_order_release);
         ++pending_;
         unlock_pool();
         wake_worker(which); // only the target worker wakes
         return ticket;
     }
 
-    // Zero-allocation synchronous 3-core fork-join: runs fn(0) on main thread and
-    // fn(1), fn(2) on workers 0 & 1, stealing any unstarted band on the main thread
-    // if Core 0 finishes its band before a worker wakes up.
+    // Lock-free synchronous 3-core fork-join: runs fn(0) on Core 0 and fn(1), fn(2)
+    // on workers 0 & 1 via atomic dispatch + short worker spin (~150 us), avoiding
+    // kernel mutex/sema/GetThreadId syscalls on hot 3D frames while sleeping at 0% CPU when idle.
     template <class Fn>
     void parallel_3way(Fn&& fn) {
-        if (!enabled_ || current_slot() != 0) {
+        if (!enabled_ || stop_atomic_.load(std::memory_order_relaxed) ||
+            fast_busy_.exchange(true, std::memory_order_acquire)) {
             fn(0); fn(1); fn(2);
             return;
         }
         auto thunk = [](void* p, int band) { (*static_cast<std::remove_reference_t<Fn>*>(p))(band); };
         void* ctx = static_cast<void*>(&fn);
-        lock_pool();
-        if (stop_ || fast_left_ != 0) {
-            unlock_pool();
-            fn(0); fn(1); fn(2);
-            return;
-        }
         ++parallel_3way_calls_;
-        fast_left_ = Workers;
-        pending_ += Workers;
+        fast_fn_ = thunk;
+        fast_ctx_ = ctx;
+        fast_rem_.store(Workers, std::memory_order_relaxed);
         for (int i = 0; i < Workers; ++i) {
-            w_[i].fast_fn = thunk;
-            w_[i].fast_ctx = ctx;
+            w_[i].fast_state.store(1, std::memory_order_seq_cst);
         }
-        unlock_pool();
-        wake_worker(0);
-        wake_worker(1);
+        for (int i = 0; i < Workers; ++i) {
+            if (w_[i].fast_sleeping.load(std::memory_order_seq_cst)) {
+#ifdef J2ME_HOST_VITA
+                if (w_[i].fast_sleeping.exchange(false, std::memory_order_seq_cst)) wake_worker(i);
+#else
+                lock_pool();
+                unlock_pool();
+                wake_worker(i);
+#endif
+            }
+        }
 
-        // Main thread immediately executes band 0 while workers 0 & 1 wake up.
+        // Main thread immediately executes band 0 while workers 0 & 1 execute bands 1 & 2.
         fn(0);
 
-        // Steal any band not yet started by a sleeping worker, then wait for in-flight bands.
-        for (;;) {
-            int stolen_band = -1;
-            lock_pool();
-            for (int i = 0; i < Workers; ++i) {
-                if (w_[i].fast_fn != nullptr) {
-                    w_[i].fast_fn = nullptr;
-                    w_[i].fast_ctx = nullptr;
-                    --pending_;
-                    --fast_left_;
-                    ++fast_steals_;
-                    stolen_band = 1 + i;
-                    notify_done_locked();
-                    break;
-                }
+        // Steal any band not yet claimed by a sleeping/preempted worker.
+        for (int i = 0; i < Workers; ++i) {
+            int expected = 1;
+            if (w_[i].fast_state.compare_exchange_strong(expected, 2, std::memory_order_acq_rel)) {
+                ++fast_steals_;
+                fn(1 + i);
+                w_[i].fast_state.store(0, std::memory_order_relaxed);
+                fast_rem_.fetch_sub(1, std::memory_order_acq_rel);
             }
-            if (stolen_band < 0 && fast_left_ == 0) {
-                unlock_pool();
-                break;
-            }
-            if (stolen_band >= 0) {
-                unlock_pool();
-                fn(stolen_band);
-                continue;
-            }
-            wait_done_step_locked([&] { return fast_left_ == 0; });
-            unlock_pool();
-            break;
         }
+
+        // Wait for any in-flight worker band to finish.
+        int spins = 0;
+        while (fast_rem_.load(std::memory_order_acquire) != 0) {
+            if (++spins < 1024) cpu_relax();
+            else {
+#ifdef J2ME_HOST_VITA
+                sceKernelDelayThread(50);
+#else
+                std::this_thread::yield();
+#endif
+            }
+        }
+        fast_fn_ = nullptr;
+        fast_ctx_ = nullptr;
+        fast_busy_.store(false, std::memory_order_release);
     }
 
     // Wait until `ticket` finished (or was dropped by epoch_clear).
@@ -466,7 +475,9 @@ private:
     struct Item { uint64_t ticket; uint32_t epoch; Task fn; };
     struct W {
         Pool* pool = nullptr; int index = 0; std::deque<Item> q; std::atomic<int> core{-1};
-        FastFn fast_fn = nullptr; void* fast_ctx = nullptr;
+        alignas(64) std::atomic<int> fast_state{0};
+        std::atomic<bool> fast_sleeping{false};
+        std::atomic<bool> has_queued{false};
 #ifdef J2ME_HOST_VITA
         SceUID sema = -1, thread = -1;
 #elif defined(__SWITCH__)
@@ -477,6 +488,15 @@ private:
         std::thread thread;
 #endif
     };
+    static inline void cpu_relax() {
+#if defined(__arm__) || defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+        __asm__ volatile("pause" ::: "memory");
+#else
+        std::this_thread::yield();
+#endif
+    }
 
     void lock_pool() {
 #ifdef J2ME_HOST_VITA
@@ -556,50 +576,74 @@ private:
         slot_cur(slot) = -1;
         register_thread_clock(slot);
         w.core.store(current_core(), std::memory_order_release);
-        lock_pool();
+        auto try_run_fast = [&]() -> bool {
+            int expected = 1;
+            if (!w.fast_state.compare_exchange_strong(expected, 2, std::memory_order_acq_rel)) return false;
+            FastFn fn = fast_fn_;
+            void* ctx = fast_ctx_;
+            { Scope s(Worker); fn(ctx, 1 + w.index); }
+            w.fast_state.store(0, std::memory_order_relaxed);
+            fast_rem_.fetch_sub(1, std::memory_order_acq_rel);
+            return true;
+        };
         for (;;) {
-#ifdef J2ME_HOST_VITA
-            while (!stop_ && w.fast_fn == nullptr && w.q.empty()) {
+            // Hot lock-free fast path + brief 150 us spin window across consecutive 3D draws.
+            if (w.fast_state.load(std::memory_order_acquire) == 1 && try_run_fast()) {
+            hot_spin:
+                const uint64_t spin_until = ticks() + 150000ull;
+                while (!stop_atomic_.load(std::memory_order_relaxed) &&
+                       !w.has_queued.load(std::memory_order_relaxed)) {
+                    if (w.fast_state.load(std::memory_order_acquire) == 1 && try_run_fast()) goto hot_spin;
+                    if (ticks() >= spin_until) break;
+                    cpu_relax();
+                }
+                continue;
+            }
+            if (w.has_queued.load(std::memory_order_acquire) || stop_atomic_.load(std::memory_order_acquire)) {
+                lock_pool();
+                if (!w.q.empty()) {
+                    Item item = std::move(w.q.front()); w.q.pop_front();
+                    if (w.q.empty()) w.has_queued.store(false, std::memory_order_relaxed);
+                    ++running_; running_tickets_.push_back(item.ticket);
+                    unlock_pool();
+                    { Scope s(Worker); item.fn(); }
+                    lock_pool();
+                    --running_; --pending_;
+                    for (auto it = running_tickets_.begin(); it != running_tickets_.end(); ++it)
+                        if (*it == item.ticket) { running_tickets_.erase(it); break; }
+                    notify_done_locked();
+                    unlock_pool();
+                    continue;
+                }
+                if (stop_) { unlock_pool(); return; }
+                w.has_queued.store(false, std::memory_order_relaxed);
                 unlock_pool();
+            }
+            // Publish sleeping before re-checking fast_state (Dekker seq_cst fence).
+            w.fast_sleeping.store(true, std::memory_order_seq_cst);
+            if (w.fast_state.load(std::memory_order_seq_cst) == 1) {
+                w.fast_sleeping.store(false, std::memory_order_relaxed);
+                continue;
+            }
+#ifdef J2ME_HOST_VITA
+            if (!stop_atomic_.load(std::memory_order_seq_cst) && !w.has_queued.load(std::memory_order_seq_cst)) {
                 SceUInt timeout = 100000;
                 if (w.sema >= 0) (void)sceKernelWaitSema(w.sema, 1, &timeout);
-                lock_pool();
             }
+            w.fast_sleeping.store(false, std::memory_order_relaxed);
 #else
             {
-                std::unique_lock<std::mutex> lk(m_, std::adopt_lock);
-                w.cv.wait(lk, [&] { return stop_ || w.fast_fn != nullptr || !w.q.empty(); });
-                lk.release();
+                std::unique_lock<std::mutex> lk(m_);
+                w.cv.wait(lk, [&] {
+                    return stop_ || !w.q.empty() || w.fast_state.load(std::memory_order_seq_cst) == 1;
+                });
             }
+            w.fast_sleeping.store(false, std::memory_order_relaxed);
 #endif
-            if (w.fast_fn != nullptr) {
-                FastFn fn = w.fast_fn;
-                void* ctx = w.fast_ctx;
-                w.fast_fn = nullptr;
-                w.fast_ctx = nullptr;
-                ++running_;
-                unlock_pool();
-                { Scope s(Worker); fn(ctx, 1 + w.index); }
-                lock_pool();
-                --running_; --pending_; --fast_left_;
-                notify_done_locked();
-                continue;
-            }
-            if (w.q.empty()) {
-                if (stop_) { unlock_pool(); return; }
-                continue;
-            }
-            Item item = std::move(w.q.front()); w.q.pop_front();
-            ++running_; running_tickets_.push_back(item.ticket);
-            unlock_pool();
-            { Scope s(Worker); item.fn(); }
-            lock_pool();
-            --running_; --pending_;
-            for (auto it = running_tickets_.begin(); it != running_tickets_.end(); ++it) if (*it == item.ticket) { running_tickets_.erase(it); break; }
-            notify_done_locked();
         }
     }
     void join_all() {
+        stop_atomic_.store(true, std::memory_order_seq_cst);
         lock_pool(); stop_ = true; unlock_pool();
         for (int i = 0; i < started_; ++i) wake_worker(i);
         for (int i = 0; i < started_; ++i) {
@@ -635,7 +679,10 @@ private:
     uint64_t next_ticket_ = 0, rr_ = 0, drains_ = 0, epoch_clears_ = 0, steals_ = 0;
     uint64_t parallel_3way_calls_ = 0, fast_steals_ = 0;
     size_t pending_ = 0, running_ = 0;
-    int fast_left_ = 0;
+    FastFn fast_fn_ = nullptr;
+    void* fast_ctx_ = nullptr;
+    std::atomic<bool> fast_busy_{false}, stop_atomic_{false};
+    std::atomic<int> fast_rem_{0};
     uint32_t epoch_ = 0;
     int started_ = 0;
     bool stop_ = false, enabled_ = false;

@@ -544,6 +544,9 @@ struct ModeResult {
     uint64_t g3d_b5_pin_ok = 0;
     uint64_t a2_draws = 0;
     uint64_t submesh_hits = 0;
+    uint64_t m3d_flush_hits = 0;
+    uint64_t m3d_flush_fb = 0;
+    uint64_t m3d_vtx_hits = 0;
 };
 
 static ModeResult run_compat_mode(const std::string& jar_path, bool pure_java_ref,
@@ -553,6 +556,7 @@ static ModeResult run_compat_mode(const std::string& jar_path, bool pure_java_re
     setenv("J2ME_M3G_BATCH4_REFERENCE", pure_java_ref ? "1" : "0", 1);
     setenv("J2ME_M3G_BATCH5_REFERENCE", pure_java_ref ? "1" : "0", 1);
     setenv("J2ME_M3G_PRIMITIVE_FILL_REFERENCE", pure_java_ref ? "1" : "0", 1);
+    setenv("J2ME_MICRO3D_NATIVE_REFERENCE", pure_java_ref ? "1" : "0", 1);
 
     std::vector<uint8_t> jbytes;
     if (!read_whole(jar_path, jbytes)) {
@@ -589,6 +593,8 @@ static ModeResult run_compat_mode(const std::string& jar_path, bool pure_java_re
     m3g_batch4::leaf5_enabled = enable_fast;
     m3g_batch4::scene5_enabled = enable_fast;
     m3g_row240::m3g_half_fused::batch5_raster_enabled = enable_fast;
+    micro3d_native::enabled = enable_fast;
+    micro3d_native::stats = {};
     m3g_batch4::stats = {};
     m3g_submesh242::calls = 0;
 
@@ -607,6 +613,9 @@ static ModeResult run_compat_mode(const std::string& jar_path, bool pure_java_re
     r.screen_rgb = VMS_RS(g_fb);
     r.submesh_hits = m3g_batch4::stats.submesh_hits;
     r.a2_draws = m3g_submesh242::calls;
+    r.m3d_flush_hits = micro3d_native::stats.flush_hits;
+    r.m3d_flush_fb = micro3d_native::stats.flush_fallbacks;
+    r.m3d_vtx_hits = micro3d_native::stats.vtx_hits;
 
     int g3d_cid = ensure_class("javax/microedition/m3g/Graphics3D");
     if (g3d_cid >= 0 && VMS_CL(g_classes)[size_t(g3d_cid)].batch5_class == m3g_batch4::B5Graphics3D) {
@@ -778,12 +787,14 @@ int main(int argc, char** argv) {
             ++non_bg;
         }
     }
-    std::printf("RESULT mode=%s passed=%d failed=%d nf=%08x nl=%08x q75=%08x clip=%08x scr=%08x pin=%llu a2=%llu sm=%llu non_bg=%zu\n",
+    std::printf("RESULT mode=%s passed=%d failed=%d nf=%08x nl=%08x q75=%08x clip=%08x scr=%08x pin=%llu a2=%llu sm=%llu m3df=%llu/%llu m3dv=%llu non_bg=%zu\n",
                 pure_java_ref ? "ref" : "cand",
                 r.passed, r.failed, r.near_far, r.null_light, r.queue75, r.m3d_clip,
                 fnv_bytes(r.screen_rgb.data(), r.screen_rgb.size()),
                 (unsigned long long)r.g3d_b5_pin_ok, (unsigned long long)r.a2_draws,
-                (unsigned long long)r.submesh_hits, non_bg);
+                (unsigned long long)r.submesh_hits,
+                (unsigned long long)r.m3d_flush_hits, (unsigned long long)r.m3d_flush_fb,
+                (unsigned long long)r.m3d_vtx_hits, non_bg);
     if (r.failed != 0 || r.passed < 18) {
         std::fprintf(stderr, "FAIL test counts: %d/%d\n", r.passed, r.failed);
         return 1;
@@ -796,6 +807,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAIL native M3G paths did not execute: submesh=%llu a2=%llu\n",
                      (unsigned long long)r.submesh_hits, (unsigned long long)r.a2_draws);
         return 4;
+    }
+    if (!pure_java_ref && (r.m3d_flush_hits == 0 || r.m3d_flush_fb != 0 || r.m3d_vtx_hits == 0)) {
+        std::fprintf(stderr, "FAIL native Micro3D paths did not execute cleanly: flush=%llu fb=%llu vtx=%llu\n",
+                     (unsigned long long)r.m3d_flush_hits, (unsigned long long)r.m3d_flush_fb,
+                     (unsigned long long)r.m3d_vtx_hits);
+        return 6;
     }
     if (non_bg < 2000) {
         std::fprintf(stderr, "FAIL Micro3D screen had too few rendered pixels: %zu\n", non_bg);
@@ -913,20 +930,23 @@ def main() -> int:
     ap.add_argument("--preview-dir", type=Path, default=None)
     args = ap.parse_args()
 
-    # Check exact class inventory = 293 and MascotME licenses exist.
-    # 289 (278 base + 11 Micro3D) + 4 Stage 1 upstream classes:
-    # java/lang/ref/Reference, java/lang/ref/WeakReference,
-    # javax/microedition/lcdui/DateField, javax/microedition/lcdui/Spacer.
+    # Check exact class inventory = 337 (R53-fit12 full J2ME API suite + Vita M3G/Micro3D)
+    # and MascotME licenses exist.
     classes = sorted((ROOT / "romfs" / "classes").rglob("*.class"))
-    assert len(classes) == 293, f"expected 293 classes, got {len(classes)}"
+    assert len(classes) == 337, f"expected 337 classes, got {len(classes)}"
     names = {p.relative_to(ROOT / "romfs" / "classes").as_posix() for p in classes}
     for required in (
         "java/lang/ref/Reference.class",
         "java/lang/ref/WeakReference.class",
         "javax/microedition/lcdui/DateField.class",
         "javax/microedition/lcdui/Spacer.class",
+        "javax/microedition/media/PlayerEvent.class",
+        "javax/microedition/io/file/FileConnection.class",
+        "javax/bluetooth/LocalDevice.class",
+        "javax/microedition/pim/PIM.class",
+        "javax/microedition/sensor/SensorManager.class",
     ):
-        assert required in names, f"missing Stage 1 class {required}"
+        assert required in names, f"missing bundled class {required}"
     assert (ROOT / "licenses" / "mascotme.txt").is_file()
     assert (ROOT / "licenses" / "mascotme-source.json").is_file()
 

@@ -28,52 +28,80 @@ static int stream_intrinsic_kind(const Method* method) {
     return StreamNone;
 }
 static bool stream_intrinsic_dispatch(int kind, const Method* method, Value* args, Value& result) {
+    auto& heap = VMS_HEAP(g_heap);
+    auto& classes = VMS_CL(g_classes);
     const int receiver = args[0].ref;
-    if (receiver <= 0 || receiver >= (int)VMS_HEAP(g_heap).size() ||
-        VMS_HEAP(g_heap)[receiver].cls != method->class_id) return false;
+    if (receiver <= 0 || size_t(receiver) >= heap.size() ||
+        heap[size_t(receiver)].cls != method->class_id) return false;
     int stream = receiver;
     const bool data_input = kind >= StreamUnsignedByte;
     if (data_input) {
-        Field* input = find_field(method->class_id, "in", "Ljava/io/InputStream;");
-        if (!input) return false;
-        stream = VMS_HEAP(g_heap)[receiver].fields[input->slot].ref;
+        Class& mc = classes[size_t(method->class_id)];
+        int in_slot = mc.stream_in_slot;
+        if (in_slot == -2) {
+            Field* input = find_field(method->class_id, "in", "Ljava/io/InputStream;");
+            in_slot = input ? input->slot : -1;
+            mc.stream_in_slot = in_slot;
+        }
+        if (in_slot < 0 || size_t(in_slot) >= heap[size_t(receiver)].fields.size()) return false;
+        stream = heap[size_t(receiver)].fields[size_t(in_slot)].ref;
         // Let the Java method deliver null/foreign-input behavior. Calling a
         // subclass's inherited read may itself contain overridden operations.
-        if (stream <= 0 || stream >= (int)VMS_HEAP(g_heap).size()) return false;
-        int cls = VMS_HEAP(g_heap)[stream].cls;
-        if (cls < 0 || VMS_CL(g_classes)[cls].name != "java/io/ByteArrayInputStream") return false;
+        if (stream <= 0 || size_t(stream) >= heap.size()) return false;
+        int cls = heap[size_t(stream)].cls;
+        if (cls < 0 || size_t(cls) >= classes.size()) return false;
+        const Class& sc = classes[size_t(cls)];
+        if (sc.stream_buf_slot < 0 && sc.name != "java/io/ByteArrayInputStream") return false;
     }
-    const int cls = VMS_HEAP(g_heap)[stream].cls;
-    Field* pos_field = find_field(cls, "pos", "I");
-    Field* count_field = find_field(cls, "count", "I");
-    Field* mark_field = find_field(cls, "mark", "I");
-    Field* buf_field = find_field(cls, "buf", "[B");
-    if (!pos_field || !count_field || !mark_field || !buf_field) return false;
-    Obj& source = VMS_HEAP(g_heap)[stream];
-    int32_t pos = source.fields[pos_field->slot].i;
-    const int32_t count = source.fields[count_field->slot].i;
+    const int cls = heap[size_t(stream)].cls;
+    Class& sc = classes[size_t(cls)];
+    if (sc.stream_pos_slot == -2) {
+        Field* pos_field = find_field(cls, "pos", "I");
+        Field* count_field = find_field(cls, "count", "I");
+        Field* mark_field = find_field(cls, "mark", "I");
+        Field* buf_field = find_field(cls, "buf", "[B");
+        if (pos_field && count_field && mark_field && buf_field) {
+            sc.stream_pos_slot = pos_field->slot;
+            sc.stream_count_slot = count_field->slot;
+            sc.stream_mark_slot = mark_field->slot;
+            sc.stream_buf_slot = buf_field->slot;
+        } else {
+            sc.stream_pos_slot = -1;
+            sc.stream_count_slot = -1;
+            sc.stream_mark_slot = -1;
+            sc.stream_buf_slot = -1;
+        }
+    }
+    if (sc.stream_pos_slot < 0) return false;
+    const size_t pos_slot = size_t(sc.stream_pos_slot);
+    const size_t count_slot = size_t(sc.stream_count_slot);
+    const size_t mark_slot = size_t(sc.stream_mark_slot);
+    const size_t buf_slot = size_t(sc.stream_buf_slot);
+    Obj& source = heap[size_t(stream)];
+    int32_t pos = source.fields[pos_slot].i;
+    const int32_t count = source.fields[count_slot].i;
     if (kind == StreamAvailable) {
         result = Value::of_i(int_bits(uint32_t(count) - uint32_t(pos))); return true;
     }
     if (kind == StreamMark) {
-        source.fields[mark_field->slot] = Value::of_i(pos); return true;
+        source.fields[mark_slot] = Value::of_i(pos); return true;
     }
     if (kind == StreamReset) {
-        source.fields[pos_field->slot] = source.fields[mark_field->slot]; return true;
+        source.fields[pos_slot] = source.fields[mark_slot]; return true;
     }
     if (kind == StreamSkip) {
         int64_t skipped = args[1].l;
         if (skipped <= 0) skipped = 0;
         else skipped = std::min<int64_t>(skipped, int_bits(uint32_t(count) - uint32_t(pos)));
-        source.fields[pos_field->slot] = Value::of_i(int_bits(uint32_t(pos) + uint32_t(skipped)));
+        source.fields[pos_slot] = Value::of_i(int_bits(uint32_t(pos) + uint32_t(skipped)));
         result = Value::of_l(skipped); return true;
     }
     if (kind == StreamReadBytes) {
         const int dst = args[1].ref, off = args[2].i, len = args[3].i;
         // Java checks the destination and range before zero length and EOF.
         if (!dst) return false;
-        if (dst < 0 || dst >= (int)VMS_HEAP(g_heap).size() || VMS_HEAP(g_heap)[dst].array_desc != "[B") return false;
-        if (off < 0 || len < 0 || off > (int)VMS_HEAP(g_heap)[dst].elems.size() - len) {
+        if (dst < 0 || size_t(dst) >= heap.size() || !heap[size_t(dst)].is_array || heap[size_t(dst)].elems.kind() != 'B') return false;
+        if (off < 0 || len < 0 || off > (int)heap[size_t(dst)].elems.size() - len) {
             return false;
         }
         if (!len) { result = Value::of_i(0); return true; }
@@ -83,14 +111,14 @@ static bool stream_intrinsic_dispatch(int kind, const Method* method, Value* arg
         result = Value::of_i(-1);
         return true;
     }
-    const int buf = source.fields[buf_field->slot].ref;
+    const int buf = source.fields[buf_slot].ref;
     // Corrupted/protected state must retain Java's exception and mutation order.
-    if (buf <= 0 || buf >= (int)VMS_HEAP(g_heap).size() || VMS_HEAP(g_heap)[buf].array_desc != "[B" ||
-        pos < 0 || count < pos || size_t(count) > VMS_HEAP(g_heap)[buf].elems.size()) return false;
+    if (buf <= 0 || size_t(buf) >= heap.size() || !heap[size_t(buf)].is_array || heap[size_t(buf)].elems.kind() != 'B' ||
+        pos < 0 || count < pos || size_t(count) > heap[size_t(buf)].elems.size()) return false;
     if (kind == StreamReadBytes) {
         const int amount = std::min(args[3].i, count - pos);
-        if (!VMS_HEAP(g_heap)[args[1].ref].elems.copy_from(VMS_HEAP(g_heap)[buf].elems, pos, args[2].i, amount)) return false;
-        source.fields[pos_field->slot] = Value::of_i(pos + amount);
+        if (!heap[size_t(args[1].ref)].elems.copy_from(heap[size_t(buf)].elems, pos, args[2].i, amount)) return false;
+        source.fields[pos_slot] = Value::of_i(pos + amount);
         result = Value::of_i(amount); return true;
     }
     const int needed = kind == StreamUnsignedShort ? 2 : kind == StreamInt ? 4 : 1;
@@ -99,10 +127,12 @@ static bool stream_intrinsic_dispatch(int kind, const Method* method, Value* arg
     // initialization and stack trace. Retry before consuming partial input;
     // the sequential Java reads consume the remainder in their normal order.
     if (amount != needed) return false;
-    const uint8_t* bytes = VMS_HEAP(g_heap)[buf].elems.read_bytes();
+    const uint8_t* bytes = heap[size_t(buf)].elems.read_bytes();
     uint32_t value = 0;
-    for (int i = 0; i < amount; ++i) value = (value << 8) | bytes[pos + i];
-    source.fields[pos_field->slot] = Value::of_i(pos + amount);
+    if (needed == 1) value = bytes[pos];
+    else if (needed == 2) value = (uint32_t(bytes[pos]) << 8) | bytes[pos + 1];
+    else value = (uint32_t(bytes[pos]) << 24) | (uint32_t(bytes[pos + 1]) << 16) | (uint32_t(bytes[pos + 2]) << 8) | bytes[pos + 3];
+    source.fields[pos_slot] = Value::of_i(pos + amount);
     result = Value::of_i(int_bits(value));
     return true;
 }

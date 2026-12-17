@@ -12,6 +12,7 @@ on:
       - 'tools/fixtures/**'
       - 'tools/testsupport/**'
       - 'tools/test_vita_*.py'
+      - 'tools/test_upstream_sync_batch*.py'
       - 'tools/test_m3g_*.py'
       - 'tools/test_batch5_perf.py'
       - 'tools/test_gc_aux_and_file_stability.py'
@@ -31,6 +32,7 @@ on:
       - 'tools/fixtures/**'
       - 'tools/testsupport/**'
       - 'tools/test_vita_*.py'
+      - 'tools/test_upstream_sync_batch*.py'
       - 'tools/test_m3g_*.py'
       - 'tools/test_batch5_perf.py'
       - 'tools/test_gc_aux_and_file_stability.py'
@@ -89,6 +91,12 @@ jobs:
           python3 -B src/vita/vita_audio_test.py
           python3 -B tools/test_vita_audio_idle.py
 
+      - name: Upstream R53-fit12 sync Batch 1/2/3 regressions
+        run: |
+          python3 -B tools/test_upstream_sync_batch1.py
+          python3 -B tools/test_upstream_sync_batch2.py
+          python3 -B tools/test_upstream_sync_batch3.py
+
   m3g-and-micro3d:
     name: M3G & Micro3D v3 Conformance (O2 + ASan/UBSan)
     runs-on: ubuntu-24.04
@@ -96,7 +104,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run M3G and Micro3D v3 4-build differential suite
-        run: python3 -B tools/test_m3g_and_micro3d_compat.py
+        run: |
+          python3 -B tools/test_m3g_and_micro3d_compat.py
+          python3 -B tools/test_vita_perf_waves.py
 
   vm-gc-and-batch5:
     name: Batch 5 M3G, Parallel GC & Async RMS (O2 + ASan/UBSan)

@@ -4,6 +4,9 @@
 #include <cstdint>
 #include <limits>
 #include "../presentation/filters.h"
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 // CPU-only specialization of display_filter::Filter::ScanlinesDX. The shared
 // renderer remains the formula/gain-table authority and the caller's fallback.
@@ -15,6 +18,35 @@ inline uint32_t shade(const uint8_t* rgb,unsigned gainQ12) {
     const unsigned b=std::min(255u,(unsigned(rgb[2])*gainQ12+2048u)>>12);
     return 0xff000000u|r|(g<<8)|(b<<16);
 }
+#if defined(__ARM_NEON)
+inline void shade_row_neon(uint32_t* __restrict__ destination,
+                           const uint8_t* __restrict__ row,
+                           const uint16_t* __restrict__ x_offsets,
+                           const uint16_t* __restrict__ gain) {
+    const uint32x4_t v_2048 = vdupq_n_u32(2048u);
+    const uint32x4_t v_255  = vdupq_n_u32(255u);
+    const uint32x4_t v_a    = vdupq_n_u32(0xff000000u);
+    for (size_t block = 0; block < display_filter::width; block += 48) {
+        const uint16_t* xo = x_offsets + block;
+        uint32_t* dst = destination + block;
+        for (size_t phase = 0; phase < 48; phase += 4) {
+            const uint8_t* p0 = row + xo[phase];
+            const uint8_t* p1 = row + xo[phase + 1];
+            const uint8_t* p2 = row + xo[phase + 2];
+            const uint8_t* p3 = row + xo[phase + 3];
+            const uint32_t r_arr[4] = {p0[0], p1[0], p2[0], p3[0]};
+            const uint32_t g_arr[4] = {p0[1], p1[1], p2[1], p3[1]};
+            const uint32_t b_arr[4] = {p0[2], p1[2], p2[2], p3[2]};
+            const uint32x4_t vg = vmovl_u16(vld1_u16(gain + phase));
+            const uint32x4_t vr = vminq_u32(vshrq_n_u32(vaddq_u32(vmulq_u32(vld1q_u32(r_arr), vg), v_2048), 12), v_255);
+            const uint32x4_t vgg = vminq_u32(vshrq_n_u32(vaddq_u32(vmulq_u32(vld1q_u32(g_arr), vg), v_2048), 12), v_255);
+            const uint32x4_t vb = vminq_u32(vshrq_n_u32(vaddq_u32(vmulq_u32(vld1q_u32(b_arr), vg), v_2048), 12), v_255);
+            const uint32x4_t out = vorrq_u32(vorrq_u32(v_a, vr), vorrq_u32(vshlq_n_u32(vgg, 8), vshlq_n_u32(vb, 16)));
+            vst1q_u32(dst + phase, out);
+        }
+    }
+}
+#endif
 }
 
 // Retain one Plan per rendering owner (not concurrently shared). No heap storage
@@ -42,16 +74,31 @@ public:
            (out_address<src_address+source_bytes&&src_address<out_address+output_bytes))return false;
         prepare(w,h);
         const auto& gains=display_filter::detail::scanlinesdx_gains();
-        for(size_t y=0;y<height;++y) {
-            const uint8_t* row=source+y_offsets_[y];
-            uint32_t* destination=output+y*pitch;
-            const uint16_t* gain=gains.data()+(y&63u)*48;
-            // The 480-pixel viewport is ten complete gain periods. No modulo,
-            // coordinate division, filter selection or edge branch per pixel.
-            for(size_t block=0;block<width;block+=48)
-                for(size_t phase=0;phase<48;++phase)
-                    destination[block+phase]=detail::shade(row+x_offsets_[block+phase],gain[phase]);
+        auto render_rows = [&](size_t y0, size_t y1) {
+            for(size_t y=y0;y<y1;++y) {
+                const uint8_t* row=source+y_offsets_[y];
+                uint32_t* destination=output+y*pitch;
+                const uint16_t* gain=gains.data()+(y&63u)*48;
+#if defined(__ARM_NEON)
+                detail::shade_row_neon(destination, row, x_offsets_.data(), gain);
+#else
+                for(size_t block=0;block<width;block+=48)
+                    for(size_t phase=0;phase<48;++phase)
+                        destination[block+phase]=detail::shade(row+x_offsets_[block+phase],gain[phase]);
+#endif
+            }
+        };
+#if defined(J2ME_P7_WORKER_H)
+        if (p7::pool().enabled()) {
+            p7::pool().parallel_3way([&](int band) {
+                const size_t y0 = (height * size_t(band)) / 3u;
+                const size_t y1 = (height * size_t(band + 1)) / 3u;
+                render_rows(y0, y1);
+            });
+            return true;
         }
+#endif
+        render_rows(0, height);
         return true;
     }
 

@@ -74,4 +74,24 @@ inline bool to_game_scaled(int x,int y,int width,int height,int scale_mode,int& 
     gy=int(int64_t(y-vp.y)*height/vp.h);
     return true;
 }
+inline bool to_game_rotated(int x,int y,int width,int height,int scale_mode,int rotation,int& gx,int& gy) {
+    const int rot=((rotation%4)+4)%4;
+    if(rot==0)return to_game_scaled(x,y,width,height,scale_mode,gx,gy);
+    if(!logical_screen::valid(width,height))return false;
+    const auto vp=logical_screen::fit_viewport_rotated(300,32,360,480,width,height,scale_mode,rot);
+    if(vp.w<=0||vp.h<=0||x<vp.x||y<vp.y||x>=vp.x+vp.w||y>=vp.y+vp.h)return false;
+    const int64_t dx=x-vp.x,dy=y-vp.y;
+    const int64_t rx=vp.w-1-dx,ry=vp.h-1-dy;
+    if(rot==1) {
+        gx=int(dy*width/vp.h);
+        gy=int(rx*height/vp.w);
+    } else if(rot==2) {
+        gx=int(rx*width/vp.w);
+        gy=int(ry*height/vp.h);
+    } else {
+        gx=int(ry*width/vp.h);
+        gy=int(dx*height/vp.w);
+    }
+    return true;
+}
 } // namespace vita_original_controls

@@ -9,13 +9,24 @@ static void layout_class(int id) {
         f.slot = f.is_static ? sslot++ : slot++;
     }
     c.instance_fields = slot;
+    vm_type::seal(VMS_CL(g_classes), id);
     c.statics.assign(sslot, Value{});
     for (const auto& f : c.fields) if (f.is_static && (f.desc == "J" || f.desc == "D")) c.statics[f.slot] = Value::of_l(0);
     c.wide_instance_slots.clear();
     if (c.super_id >= 0) c.wide_instance_slots = VMS_CL(g_classes)[c.super_id].wide_instance_slots;
+    uint64_t ref_mask = (c.super_id >= 0) ? VMS_CL(g_classes)[c.super_id].ref_slot_mask : 0u;
     for (const auto& f : c.fields) {
-        if (!f.is_static && (f.desc == "J" || f.desc == "D")) c.wide_instance_slots.push_back(f.slot);
+        if (!f.is_static) {
+            if (f.desc == "J" || f.desc == "D") c.wide_instance_slots.push_back(f.slot);
+            if (!f.desc.empty() && (f.desc[0] == 'L' || f.desc[0] == '[') && f.slot >= 0 && f.slot < 64) {
+                ref_mask |= (uint64_t(1) << unsigned(f.slot));
+            }
+        }
     }
+    c.ref_slot_mask = ref_mask;
+    c.ref_mask_exact = (c.instance_fields >= 0 && c.instance_fields <= 64) &&
+                       (c.super_id < 0 || VMS_CL(g_classes)[c.super_id].ref_mask_exact);
+    c.has_ref_fields = !c.ref_mask_exact || (ref_mask != 0u);
     c.is_java_thread = (c.name == "java/lang/Thread") ||
                        (c.super_id >= 0 && VMS_CL(g_classes)[c.super_id].is_java_thread);
     c.layout_cached = true;
@@ -167,6 +178,7 @@ static int load_class_bytes(const std::string& name, const std::vector<uint8_t>&
     bind_library_layout(id, data);
     bind_loading_layout(id, data);
     m3g_batch4::bind_batch5_layout(id, data);
+    micro3d_native::bind_layout(id, data);
 #ifdef J2ME_P2_ALLOCATION_PROBE_OBSERVER
     p2_probe_bind(id, data); // default-off observer pins the ACTUAL loaded bytes
 #endif

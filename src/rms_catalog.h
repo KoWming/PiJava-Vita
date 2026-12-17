@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <dirent.h>
 #include <fstream>
+#include <memory>
+#include <new>
 #include <string>
 #include <sys/stat.h>
 #include <vector>
@@ -60,9 +62,17 @@ inline bool valid_snapshot(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
     uint64_t position = 0, size = uint64_t(st.st_size);
+    // Read typical small record stores once instead of invoking ifstream per record.
+    std::unique_ptr<unsigned char[]> table;
+    if (size >= 1024 && size <= 65536) {
+        table.reset(new (std::nothrow) unsigned char[size]);
+        if (table && !in.read(reinterpret_cast<char*>(table.get()), std::streamsize(size))) return false;
+    }
     auto read_word = [&](uint32_t& value) {
-        unsigned char bytes[4];
-        if (position > size || size - position < 4 || !in.read(reinterpret_cast<char*>(bytes), 4)) return false;
+        if (position > size || size - position < 4) return false;
+        unsigned char word[4];
+        if (!table && !in.read(reinterpret_cast<char*>(word), 4)) return false;
+        const auto* bytes = table ? table.get() + position : word;
         position += 4;
         value = (uint32_t(bytes[0]) << 24) | (uint32_t(bytes[1]) << 16) | (uint32_t(bytes[2]) << 8) | bytes[3];
         return true;
@@ -88,7 +98,14 @@ inline bool valid_snapshot(const std::string& path) {
         if (modern && length == UINT32_MAX) continue;
         if (length > INT32_MAX || length > size - position) return false;
         position += length;
-        in.seekg(std::streamoff(position), std::ios::beg);
+        if (table) continue;
+        // Keep stream read-ahead for small records instead of discarding it on seekg.
+        if (length <= 4096) {
+            in.ignore(std::streamsize(length));
+            if (in.gcount() != std::streamsize(length)) return false;
+        } else {
+            in.seekg(std::streamoff(position), std::ios::beg);
+        }
         if (!in) return false;
     }
     return position == size && (!modern || seen == slots) && in.peek() == std::char_traits<char>::eof() && !in.bad();
