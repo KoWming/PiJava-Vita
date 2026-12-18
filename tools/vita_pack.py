@@ -17,10 +17,10 @@ import tempfile
 import zipfile
 
 from vita_verify import (CheckError, CORE_CLASSES, FONTS, LIVEAREA, SKINS,
-                         UI_FONTS, UI_FONT_LICENSES, check_class, check_elf,
-                         check_font, check_livearea, check_png, check_skin,
-                         check_ttf, check_ui_license, safe_path,
-                         validate_metadata, verify as verify_vpk)
+                         SOUNDFONTS, UI_FONTS, UI_FONT_LICENSES, check_class,
+                         check_elf, check_font, check_livearea, check_png,
+                         check_sf2, check_skin, check_ttf, check_ui_license,
+                         safe_path, validate_metadata, verify as verify_vpk)
 
 ROOT = Path(__file__).resolve().parent.parent
 TITLE_ID = "PJAV00001"
@@ -54,7 +54,7 @@ def parse_vita_release_version(raw=None):
 RELEASE_VERSION, APP_VERSION = parse_vita_release_version()
 RESOURCE_ROOT = ROOT / "assets" / "vita"
 PACK_TOOLS = ("vita-elf-create", "vita-make-fself", "vita-mksfoex", "vita-pack-vpk")
-ASSET_DIRECTORIES = ("classes", "font", "skins")
+ASSET_DIRECTORIES = ("classes", "font", "skins", "soundfont")
 LICENSE_FILES = {
     "LICENSE": "licenses/PiJava-GPL-3.0.txt",
     "assets/vita/LICENSE.txt": "licenses/Vita-resources.txt",
@@ -67,6 +67,8 @@ LICENSE_FILES = {
     "third_party/ui-fonts/DejaVu-copyright.txt": "licenses/DejaVu-copyright.txt",
     "third_party/ui-fonts/Droid-copyright.txt": "licenses/Droid-copyright.txt",
     "third_party/ui-fonts/Apache-2.0.txt": "licenses/Apache-2.0.txt",
+    "third_party/timgm6mb/copyright.txt": "licenses/TimGM6mb-copyright.txt",
+    "licenses/GPL-2.0.txt": "licenses/GPL-2.0.txt",
     "assets/phone-skins/README.md": "licenses/Original-skins.txt",
     "licenses/mascotme.txt": "licenses/MascotME-MIT.txt",
     "licenses/mascotme-source.json": "licenses/MascotME-source.json",
@@ -138,6 +140,8 @@ def runtime_files(root=ROOT):
         raise PackError("runtime assets are missing original UI TrueType fonts")
     if not all(name in names for name in SKINS):
         raise PackError("runtime assets are missing original skins")
+    if not all(name in names for name in SOUNDFONTS):
+        raise PackError("runtime assets are missing bundled GM SoundFont")
     for path, name in entries:
         if name.endswith(".class"):
             check_class(path.read_bytes(), name)
@@ -147,6 +151,8 @@ def runtime_files(root=ROOT):
             check_ttf(path.read_bytes(), name)
         if name.startswith("skins/"):
             check_skin(path.read_bytes(), name)
+        if name.startswith("soundfont/") and name.endswith(".sf2"):
+            check_sf2(path.read_bytes(), name)
     return entries
 
 

@@ -5,6 +5,15 @@
 
 ---
 
+## v0.89 (`APP_VER 00.89`) — 2026-12-18
+- **VPK 内置开源 GM 采样音色库（`TimGM6mb.sf2`）实现开箱即用真实 MIDI 音质（Issue #1 完整修复）**：
+  - 随包打包开源 General MIDI 采样音色库 [romfs/soundfont/gm.sf2](romfs/soundfont/gm.sf2)（`TimGM6mb.sf2`，5.7 MB，136 组预设 / 288 万采样，PS Vita 稳态内存约 5.6 MiB），随附 [TimGM6mb copyright](third_party/timgm6mb/copyright.txt) 与 [GPL-2.0](licenses/GPL-2.0.txt) 声明及 `vita_verify.py` SHA-256 完整性校验；无需手动配置即可在《韩版疯狂坦克》等全部 MIDI 游戏中还原真实三角钢琴、竖琴、管乐与行进军鼓音色。
+  - 保留用户自定义优先级：`ux0:data/PiJava/soundfont.sf2` → `gm.sf2` → `soundfonts/gm.sf2` → 内置 `app0:soundfont/gm.sf2`；创建 `ux0:data/PiJava/soundfont.reference.enable` 可临时切回内置 128 乐器 FM 合成器对照。
+- **SoundFont 2.01 合成引擎精确化与零分配立体声混响**（[sf2_synth.h](src/sf2_synth.h)、[audio_engine.h](src/audio_engine.h)）：
+  - 将音量包络 `Decay`/`Release` 修正为标准 **SF2 -100 dB 指数分贝衰减**并支持键位缩放（`gen 39/40`），彻底解决竖琴/钢琴音符拖尾发糊问题；
+  - 新增 **调制包络 AHDSR → 动态低通滤波（`gen 11 modEnvToFilterFc` + `gen 25..30`）**、力度亮度调制与颤音 LFO（`gen 6/23/24`），解决钢琴与军鼓高频发闷问题；
+  - 分离 Preset 相对偏移与 Instrument 绝对默认值，并新增零堆分配 **Schroeder 立体声混响总线**（响应 MIDI `CC 91` 与 SF2 `gen 16`），还原真实钢琴厅堂混响空间感。
+
 ## v0.88 (`APP_VER 00.88`) — 2026-12-17
 - **修复 MIDI 音乐音色失真与打击乐白噪声问题（Issue #1）**：
   - 全新内置 **128 乐器 2-OP FM / 减法 GM 合成器**（[gm_synth.h](src/gm_synth.h)），为钢琴/电钢、风琴、过载/失真电吉他、拨弦/Slap/合成贝斯、弦乐合奏、铜管膨胀、萨克斯/长笛、方波/锯齿/五度合成主音等全部 128 种 GM 音色提供独立波形、调制衰减与 ADSR 包络。

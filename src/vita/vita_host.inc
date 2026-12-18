@@ -2171,12 +2171,17 @@ int main(int,char**) {
         std::to_string(VMS_PLAT(g_audio_sink).asyncRenderActive()?1:0)+
         " reference="+std::to_string(audio_thread_ref?1:0));
     const bool midi_legacy=j2me_paths::root_entry_stat("midi-synth-legacy.enable")==0;
+    const bool sf2_disabled=j2me_paths::root_entry_stat("soundfont.reference.enable")==0;
     VMS_PLAT(g_audio).setEnhancedSynth(!midi_legacy);
-    if(!midi_legacy) {
-        static const char* kSf2Names[]={"soundfont.sf2","gm.sf2","soundfonts/gm.sf2"};
+    if(!midi_legacy&&!sf2_disabled) {
+        const std::string candidates[]={
+            j2me_paths::join("soundfont.sf2"),
+            j2me_paths::join("gm.sf2"),
+            j2me_paths::join("soundfonts/gm.sf2"),
+            j2me_paths::asset("soundfont/gm.sf2")
+        };
         bool sf2_loaded=false;
-        for(const char* name:kSf2Names) {
-            const std::string full=j2me_paths::join(name);
+        for(const std::string& full:candidates) {
             struct stat st{};
             if(stat(full.c_str(),&st)!=0||!S_ISREG(st.st_mode)||st.st_size<64) continue;
             std::string sf2_err;
@@ -2189,8 +2194,10 @@ int main(int,char**) {
             log_line("AUDIO sf2_rejected path="+full+" reason="+sf2_err);
         }
         if(!sf2_loaded) log_line("AUDIO synth=builtin_gm_fm soundfont=none optional_path=ux0:data/PiJava/soundfont.sf2");
-    } else {
+    } else if(midi_legacy) {
         log_line("AUDIO synth=legacy_sine marker=ux0:data/PiJava/midi-synth-legacy.enable");
+    } else {
+        log_line("AUDIO synth=builtin_gm_fm marker=ux0:data/PiJava/soundfont.reference.enable");
     }
     host_menu::load_settings(j2me_paths::join("menu.cfg"),VMS_PLAT(g_menu_settings));
     s.stats.load(j2me_paths::join("playtime.cfg"));

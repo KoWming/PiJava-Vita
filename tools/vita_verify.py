@@ -31,6 +31,9 @@ SKINS = {
     "skins/phone-blue.skin": (121985, "3f655a57b449e2fe41f266c05c204092ba8c046ca10b0d1c5a7df9a01bca708c"),
     "skins/phone-ivory.skin": (86165, "ef8c2eb0ab248d30a49801d17f9b2df8c57a971344fd7056a4be9e910c563487"),
 }
+SOUNDFONTS = {
+    "soundfont/gm.sf2": (5969788, "c5378b62028c920cb11e4803327983fee2f2cdff5dc89c708e39da417e51c854"),
+}
 UI_FONT_LICENSES = {
     "licenses/UI-fonts.txt": None,  # Project-authored provenance; bounded UTF-8.
     "licenses/DejaVu-copyright.txt": "63d3ba759d12804c5b31a9d5940d855c1820d1f5999e6b0872eb1c7ff045fbc9",
@@ -268,6 +271,18 @@ def check_livearea(data, names):
         check("/" not in name and LIVEAREA + name in names, "missing or unsafe LiveArea resource: " + name)
         images.append((LIVEAREA + name, dimensions))
     return images
+
+
+def check_sf2(data, name):
+    """Bounded RIFF/sfbk SoundFont 2 structural & identity check."""
+    check(len(data) >= 64 and data[:4] == b"RIFF" and data[8:12] == b"sfbk",
+          "invalid SoundFont 2 header: " + name)
+    riff_size = struct.unpack_from("<I", data, 4)[0]
+    check(12 <= riff_size + 8 <= len(data) + 1, "truncated SoundFont 2 RIFF: " + name)
+    if name in SOUNDFONTS:
+        expected_size, expected_sha = SOUNDFONTS[name]
+        check(len(data) == expected_size and hashlib.sha256(data).hexdigest() == expected_sha,
+              "bundled SoundFont does not match expected identity: " + name)
 
 
 def check_font(data, record_size, name):
@@ -529,15 +544,18 @@ def verify(path, expect_title_id=TITLE_ID, require_assets=True):
                     font_count += 1
             ui_fonts = [n for n in names if n.startswith("font/") and n.endswith(".ttf")]
             skins = [n for n in names if n.startswith("skins/") and not n.endswith("/")]
+            soundfonts = [n for n in names if n.startswith("soundfont/") and n.endswith(".sf2")]
             for name in ui_fonts:
                 check_ttf(archive.read(name), name)
             for name in skins:
                 check_skin(archive.read(name), name)
+            for name in soundfonts:
+                check_sf2(archive.read(name), name)
             for name in UI_FONT_LICENSES:
                 if name in names:
                     check_ui_license(archive.read(name), name)
-            note.append("classes=%d fonts=%d ui_fonts=%d skins=%d entries=%d" %
-                        (len(classes), font_count, len(ui_fonts), len(skins), len(names)))
+            note.append("classes=%d fonts=%d ui_fonts=%d skins=%d soundfonts=%d entries=%d" %
+                        (len(classes), font_count, len(ui_fonts), len(skins), len(soundfonts), len(names)))
             if not require_assets:
                 note.append("Runtime assets are optional for this explicit executable-only check")
     except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError, struct.error) as error:

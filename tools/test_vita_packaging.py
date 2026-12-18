@@ -90,7 +90,7 @@ def fixture_entries():
         entries["classes/" + name] = java_class(name[:-6])
     for name, record in verify.FONTS.items():
         entries[name] = bitmap_font(record)
-    for name in (*verify.UI_FONTS, *verify.SKINS):
+    for name in (*verify.UI_FONTS, *verify.SKINS, *verify.SOUNDFONTS):
         entries[name] = (ROOT / "romfs" / name).read_bytes()
     for source, destination in pack.LICENSE_FILES.items():
         entries[destination] = (ROOT / source).read_bytes()
@@ -384,13 +384,17 @@ class PackagingTests(unittest.TestCase):
     def test_original_ui_asset_identities(self):
         self.assertEqual(len(verify.UI_FONTS), 2)
         self.assertEqual(len(verify.SKINS), 6)
-        for name, (size, digest) in {**verify.UI_FONTS, **verify.SKINS}.items():
+        self.assertEqual(len(verify.SOUNDFONTS), 1)
+        for name, (size, digest) in {**verify.UI_FONTS, **verify.SKINS, **verify.SOUNDFONTS}.items():
             with self.subTest(name=name):
                 data = (ROOT / "romfs" / name).read_bytes()
                 self.assertEqual(len(data), size)
                 self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
-        self.assertEqual(pack.ASSET_DIRECTORIES, ("classes", "font", "skins"))
+        self.assertEqual(pack.ASSET_DIRECTORIES, ("classes", "font", "skins", "soundfont"))
         self.assertNotIn("ui", pack.ASSET_DIRECTORIES)
+        bad_sf2 = bytearray(self.base["soundfont/gm.sf2"])
+        bad_sf2[-1] ^= 1
+        self.reject({"soundfont/gm.sf2": bytes(bad_sf2)}, message="SoundFont does not match")
 
     def test_missing_ui_true_type_fonts(self):
         for name in verify.UI_FONTS:

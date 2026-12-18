@@ -482,6 +482,49 @@ static void test_soundfont2(const std::string& tmpDir) {
     std::printf("[UNIT] Native SoundFont 2.01 (.sf2) wavetable synth PASS\n");
 }
 
+static void test_bundled_timgm6mb_sf2(const std::string& sf2Path) {
+    j2me_audio::Engine eng;
+    std::string err;
+    assert(eng.loadSoundFontFile(sf2Path, err) && err.empty());
+    assert(eng.hasSoundFont());
+    assert(eng.soundFontPresets() == 136);
+    assert(eng.soundFontSamples() == 2882168);
+
+    // Verify Bright Acoustic Piano (1) + CC91 reverb, Harp (46) crisp exponential dB decay,
+    // Alto Sax (65), English Horn (69), and Bank 128 Snare (38) + Kick (36) all render cleanly.
+    std::vector<uint8_t> trk;
+    put_vlq(trk, 0); trk.push_back(0xc0); trk.push_back(1);  // Bright Acoustic Piano
+    put_vlq(trk, 0); trk.push_back(0xb0); trk.push_back(91); trk.push_back(63); // Reverb send
+    put_vlq(trk, 0); trk.push_back(0xc1); trk.push_back(46); // Orchestral Harp
+    put_vlq(trk, 0); trk.push_back(0xc2); trk.push_back(65); // Alto Sax
+    put_vlq(trk, 0); trk.push_back(0xc3); trk.push_back(69); // English Horn
+    put_vlq(trk, 0); trk.push_back(0x90); trk.push_back(60); trk.push_back(120);
+    put_vlq(trk, 0); trk.push_back(0x91); trk.push_back(76); trk.push_back(120);
+    put_vlq(trk, 0); trk.push_back(0x92); trk.push_back(45); trk.push_back(120);
+    put_vlq(trk, 0); trk.push_back(0x93); trk.push_back(45); trk.push_back(120);
+    put_vlq(trk, 0); trk.push_back(0x99); trk.push_back(38); trk.push_back(127);
+    put_vlq(trk, 0); trk.push_back(0x99); trk.push_back(36); trk.push_back(127);
+    put_vlq(trk, 240); trk.push_back(0x80); trk.push_back(60); trk.push_back(0);
+    put_vlq(trk, 0); trk.push_back(0x81); trk.push_back(76); trk.push_back(0);
+    put_vlq(trk, 0); trk.push_back(0x82); trk.push_back(45); trk.push_back(0);
+    put_vlq(trk, 0); trk.push_back(0x83); trk.push_back(45); trk.push_back(0);
+    put_vlq(trk, 480); trk.push_back(0xb0); trk.push_back(7); trk.push_back(100);
+    int h = eng.load(make_midi(trk), "audio/midi", err);
+    assert(h > 0 && err.empty());
+    assert(eng.start(h));
+    std::vector<int16_t> pcm(36000 * 2, 0);
+    for (size_t off = 0; off < 36000; off += 1024) {
+        eng.render(pcm.data() + off * 2, std::min<size_t>(1024, 36000 - off));
+    }
+    const double rAtk = rms_range(pcm, 500, 12000);
+    const double rTail = rms_range(pcm, 24000, 35000);
+    assert(std::isfinite(rAtk) && rAtk > 0.08);
+    assert(std::isfinite(rTail) && rTail < rAtk * 0.45);
+    assert(eng.close(h));
+    eng.clearSoundFont();
+    std::printf("[UNIT] Bundled TimGM6mb.sf2 (136 presets, 2.88M samples, ModEnv LPF + Reverb) PASS\n");
+}
+
 // ---------- 3. Compressed WAV decoders (PCM24, A-law, u-law, IMA-ADPCM, MS-ADPCM) ----------
 static std::vector<uint8_t> wrap_wav(uint16_t fmtTag, uint16_t ch, uint32_t rate, uint16_t align, uint16_t bits,
                                      const std::vector<uint8_t>& fmtExtra, const std::vector<uint8_t>& data) {
@@ -604,9 +647,10 @@ static void test_compressed_wav_decoders() {
 }
 
 int main(int argc, char** argv) {
-    assert(argc == 2);
+    assert(argc == 3);
     test_gm_128_and_drums();
     test_soundfont2(argv[1]);
+    test_bundled_timgm6mb_sf2(argv[2]);
     test_compressed_wav_decoders();
     std::printf("ALL_AUDIO_SYNTH_AND_SF2_TESTS_PASS\n");
     return 0;
@@ -628,7 +672,7 @@ def main() -> int:
                 ["g++", "-std=gnu++17", f"-I{ROOT / 'src'}", *flags, str(src), "-lm", "-lpthread", "-o", str(exe)],
                 check=True,
             )
-            r = subprocess.run([str(exe), str(tmp)], capture_output=True, text=True)
+            r = subprocess.run([str(exe), str(tmp), str(ROOT / "romfs" / "soundfont" / "gm.sf2")], capture_output=True, text=True)
             if r.returncode != 0:
                 print(f"[{label} FAILED rc={r.returncode}]\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
                 raise SystemExit(1)

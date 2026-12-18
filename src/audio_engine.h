@@ -35,7 +35,7 @@ private:
     struct Event { uint64_t at = 0; uint32_t order = 0; uint32_t tempo = 0; uint8_t status = 0, a = 0, b = 0; };
     struct Channel {
         int program = 0, volume = 100, expression = 127, pan = 64, bend = 8192;
-        int bankMsb = 0, bankLsb = 0, modulation = 0;
+        int bankMsb = 0, bankLsb = 0, modulation = 0, reverb = 40;
         int rpnMsb = 127, rpnLsb = 127;
         int bendRangeSemisInt = 2, bendRangeCents = 0;
         double bendRangeSemis = 2.0;
@@ -65,9 +65,81 @@ private:
     double decayStepDrum_ = 1.0, decayStepProg16_ = 1.0, decayStepOther_ = 1.0;
     double prog16TailStep_ = 1.0, kickFreqStep_ = 1.0;
     std::deque<int> ends_; int nextHandle_ = 1; size_t totalBytes_ = 0; bool paused_ = false;
+    // Compact zero-allocation Schroeder stereo reverb bus (~24 KiB) for MIDI CC 91 / SF2 gen 16.
+    struct StereoReverb {
+        static constexpr size_t kC0 = 1213, kC1 = 1361, kC2 = 1493, kC3 = 1619;
+        static constexpr size_t kA0 = 241, kA1 = 563;
+        std::array<float, kC0> c0L{}, c0R{};
+        std::array<float, kC1> c1L{}, c1R{};
+        std::array<float, kC2> c2L{}, c2R{};
+        std::array<float, kC3> c3L{}, c3R{};
+        std::array<float, kA0> a0L{}, a0R{};
+        std::array<float, kA1> a1L{}, a1R{};
+        float lp0L = 0, lp0R = 0, lp1L = 0, lp1R = 0, lp2L = 0, lp2R = 0, lp3L = 0, lp3R = 0;
+        size_t i0 = 0, i1 = 0, i2 = 0, i3 = 0, ia0 = 0, ia1 = 0;
+        bool active = false;
+        void clear() noexcept {
+            c0L.fill(0); c0R.fill(0); c1L.fill(0); c1R.fill(0);
+            c2L.fill(0); c2R.fill(0); c3L.fill(0); c3R.fill(0);
+            a0L.fill(0); a0R.fill(0); a1L.fill(0); a1R.fill(0);
+            lp0L = lp0R = lp1L = lp1R = lp2L = lp2R = lp3L = lp3R = 0;
+            i0 = i1 = i2 = i3 = ia0 = ia1 = 0;
+            active = false;
+        }
+        void process(const double* inL, const double* inR, double* mixL, double* mixR, size_t n, bool hasInput) noexcept {
+            if (!hasInput && !active) return;
+            constexpr float kFb = 0.74f;
+            constexpr float kDamp = 0.35f;
+            constexpr float kWet = 0.24f;
+            float peak = 0.0f;
+            for (size_t i = 0; i < n; ++i) {
+                const float xL = hasInput ? float(inL[i]) : 0.0f;
+                const float xR = hasInput ? float(inR[i]) : 0.0f;
+                // Gentle stereo cross-feed into comb bank
+                const float sL = xL * 0.75f + xR * 0.25f;
+                const float sR = xR * 0.75f + xL * 0.25f;
+
+                auto comb = [&](float in, float& bufVal, float& lp) -> float {
+                    const float out = bufVal;
+                    lp = out * (1.0f - kDamp) + lp * kDamp;
+                    bufVal = in + lp * kFb;
+                    return out;
+                };
+                float yL = comb(sL, c0L[i0], lp0L) + comb(sL, c1L[i1], lp1L)
+                         + comb(sL, c2L[i2], lp2L) + comb(sL, c3L[i3], lp3L);
+                float yR = comb(sR, c0R[i0], lp0R) + comb(sR, c1R[i1], lp1R)
+                         + comb(sR, c2R[i2], lp2R) + comb(sR, c3R[i3], lp3R);
+                if (++i0 == kC0) i0 = 0;
+                if (++i1 == kC1) i1 = 0;
+                if (++i2 == kC2) i2 = 0;
+                if (++i3 == kC3) i3 = 0;
+
+                auto allpass = [](float in, float& bufVal) -> float {
+                    const float d = bufVal;
+                    const float out = -in + d;
+                    bufVal = in + d * 0.5f;
+                    return out;
+                };
+                yL = allpass(allpass(yL * 0.25f, a0L[ia0]), a1L[ia1]);
+                yR = allpass(allpass(yR * 0.25f, a0R[ia0]), a1R[ia1]);
+                if (++ia0 == kA0) ia0 = 0;
+                if (++ia1 == kA1) ia1 = 0;
+
+                const float wL = yL * kWet;
+                const float wR = yR * kWet;
+                mixL[i] += double(wL);
+                mixR[i] += double(wR);
+                const float a = std::max(std::fabs(wL), std::fabs(wR));
+                if (a > peak) peak = a;
+            }
+            active = hasInput || (peak > 1.0e-5f);
+            if (!active) clear();
+        }
+    };
     bool fastSynth_ = true;
     bool enhancedSynth_ = true;
     j2me_sf2::SoundFont sf2_{};
+    StereoReverb reverb_{};
     bool lastLoadTolerant_ = false; // 0.2.123 P3 diagnostics only
     using LockFn = void(*)(void*);
     LockFn lockFn_ = nullptr, unlockFn_ = nullptr;
@@ -485,6 +557,7 @@ private:
             if(ev.a==0)ch.bankMsb=ev.b;
             else if(ev.a==32)ch.bankLsb=ev.b;
             else if(ev.a==1)ch.modulation=ev.b;
+            else if(ev.a==91)ch.reverb=ev.b;
             else if(ev.a==7)ch.volume=ev.b;
             else if(ev.a==11)ch.expression=ev.b;
             else if(ev.a==10){ch.pan=ev.b;ch.panLeft=std::sqrt(1-ev.b/127.0);ch.panRight=std::sqrt(ev.b/127.0);}
@@ -508,7 +581,7 @@ private:
             else if(ev.a==120){for(auto& v:p.voices)if(v.channel==c)v.active=false;}
             else if(ev.a==123){for(auto& v:p.voices)if(v.active&&v.channel==c){if(ch.sustain)v.held=true;else releaseVoice(v,ev.at);}}
             else if(ev.a==121){
-                ch.volume=100;ch.expression=127;ch.pan=64;ch.bend=8192;ch.modulation=0;
+                ch.volume=100;ch.expression=127;ch.pan=64;ch.bend=8192;ch.modulation=0;ch.reverb=40;
                 ch.rpnMsb=127;ch.rpnLsb=127;ch.bendRangeSemisInt=2;ch.bendRangeCents=0;ch.bendRangeSemis=2.0;
                 ch.bendScale=1;ch.panLeft=0.70431739445081454;ch.panRight=0.70988520753289097;ch.sustain=false;
                 for(auto& v:p.voices)if(v.active&&v.channel==c&&v.held)releaseVoice(v,ev.at);
@@ -562,7 +635,7 @@ private:
                         chosen->channel=c;chosen->note=ev.a;
                         chosen->velocity=z.velOverride>=0?int(z.velOverride):int(ev.b);
                         chosen->program=ch.program;chosen->begin=ev.at;
-                        sf2_.initVoice(chosen->sf2,z,ev.a);
+                        sf2_.initVoice(chosen->sf2,z,ev.a,chosen->velocity);
                     }
                     return;
                 }
@@ -625,7 +698,7 @@ private:
                         if(v.released || v.choked) v.active = false;
                         else if(ageFrames > 0) {
                             const auto& ch = p.channels[size_t(v.channel)];
-                            if(!sf2_.renderVoice(v.sf2, false, false, float(ch.bendScale), float(ch.modulation) / 127.0f, 0.0f, float(ch.pan) / 127.0f, size_t(std::min<uint64_t>(ageFrames, SampleRate * 4u)), nullptr, nullptr))
+                            if(!sf2_.renderVoice(v.sf2, false, false, float(ch.bendScale), float(ch.modulation) / 127.0f, 0.0f, float(ch.pan) / 127.0f, 0.0f, size_t(std::min<uint64_t>(ageFrames, SampleRate * 4u)), nullptr, nullptr))
                                 v.active = false;
                         }
                     } else {
@@ -654,7 +727,7 @@ private:
         const float scaled = lim * 32767.0f;
         return int16_t(scaled >= 0.0f ? int32_t(scaled + 0.5f) : int32_t(scaled - 0.5f));
     }
-    void renderVoiceSegment(Player& p, Voice& v, size_t seg, double* mixL, double* mixR) {
+    void renderVoiceSegment(Player& p, Voice& v, size_t seg, double* mixL, double* mixR, double* revL = nullptr, double* revR = nullptr, bool* revFed = nullptr) {
         if (!v.active || seg == 0) return;
         if (enhancedSynth_) {
             const auto& ch = p.channels[size_t(v.channel)];
@@ -665,11 +738,14 @@ private:
                                * pVol;
             const float modWheel = float(ch.modulation) * (1.0f / 127.0f);
             if (v.useSf2 && sf2_.loaded()) {
+                const float chRev = float(ch.reverb) * (1.0f / 127.0f);
+                if (revFed && revL && pVol > 0.0f && (chRev > 0.005f || (v.sf2.zone && v.sf2.zone->reverbSend > 0.005f)))
+                    *revFed = true;
                 const bool alive = sf2_.renderVoice(
                     v.sf2, v.released, v.choked,
                     float(ch.bendScale), modWheel,
-                    chGain * 0.44f, float(ch.pan) * (1.0f / 127.0f),
-                    seg, mixL, mixR
+                    chGain * 0.52f, float(ch.pan) * (1.0f / 127.0f), chRev,
+                    seg, mixL, mixR, revL, revR
                 );
                 v.envelope = double(v.sf2.envVal);
                 if (!alive) v.active = false;
@@ -931,11 +1007,18 @@ private:
         constexpr size_t Chunk = 256;
         double mixL[Chunk];
         double mixR[Chunk];
+        double revL[Chunk];
+        double revR[Chunk];
         for (size_t base = 0; base < frames; base += Chunk) {
             const size_t chunk = std::min<size_t>(Chunk, frames - base);
+            bool revFed = false;
             if (stereo) {
                 std::memset(mixL, 0, chunk * sizeof(double));
                 std::memset(mixR, 0, chunk * sizeof(double));
+                if (enhancedSynth_ && sf2_.loaded()) {
+                    std::memset(revL, 0, chunk * sizeof(double));
+                    std::memset(revR, 0, chunk * sizeof(double));
+                }
             }
             size_t off = 0;
             while (off < chunk) {
@@ -984,12 +1067,14 @@ private:
                 // Step 2: render [off, off + seg) for every started player.
                 double* segL = stereo ? (mixL + off) : nullptr;
                 double* segR = stereo ? (mixR + off) : nullptr;
+                double* segRevL = (stereo && enhancedSynth_ && sf2_.loaded()) ? (revL + off) : nullptr;
+                double* segRevR = (stereo && enhancedSynth_ && sf2_.loaded()) ? (revR + off) : nullptr;
                 for (size_t a = 0; a < activeCount; ++a) {
                     Player& p = *active[a];
                     if (p.state != Started) continue;
                     if (p.midi && p.rate == 100000 && p.rateFraction == 0) {
                         for (auto& v : p.voices) {
-                            if (v.active) renderVoiceSegment(p, v, seg, segL, segR);
+                            if (v.active) renderVoiceSegment(p, v, seg, segL, segR, segRevL, segRevR, &revFed);
                         }
                         p.frame += uint64_t(seg);
                         if (p.frame >= p.frames && p.remaining == 1) {
@@ -1071,6 +1156,9 @@ private:
                 off += seg;
             }
             if (stereo) {
+                if (enhancedSynth_ && sf2_.loaded()) {
+                    reverb_.process(revL, revR, mixL, mixR, chunk, revFed);
+                }
                 int16_t* dst = stereo + base * 2;
                 if (enhancedSynth_) {
                     for (size_t i = 0; i < chunk; ++i) {
@@ -1207,7 +1295,7 @@ public:
     // P7.3-r2 (read-only): render() would only zero-fill and change no state.
     bool idle() const {return pausedAtomic_.load(std::memory_order_acquire)||activeAtomic_.load(std::memory_order_acquire)==0;}
     bool pollEnd(int& h) {LockGuard lk(this);if(ends_.empty())return false;h=ends_.front();ends_.pop_front();hasEndsAtomic_.store(!ends_.empty(),std::memory_order_release);return true;}
-    void reset() {LockGuard lk(this);for(auto& p:players_)p=Player{};totalBytes_=0;ends_.clear();paused_=false;syncAtomicsLocked();}
+    void reset() {LockGuard lk(this);for(auto& p:players_)p=Player{};totalBytes_=0;ends_.clear();paused_=false;reverb_.clear();syncAtomicsLocked();}
     int playTone(int note,int durationMs,int level) {
         if(note<0||note>127||durationMs<1||durationMs>60000)return 0;
         LockGuard lk(this);
